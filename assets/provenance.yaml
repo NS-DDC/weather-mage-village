@@ -1,0 +1,90 @@
+# Where each file in assets/ and vendor/ came from, one entry per file. The field names are the
+# provenance record's, so the entries carry over when the game grows.
+# - path: assets/hit.wav      # relative to this game's folder
+#   origin: ai                # ai | bought | cc0 | you | outsourced | template | plugin | licensed | code | unknown
+#   tool: "what made or fetched it: the generator, or the script for code"
+#   model: "the model ID, when a model made it or an AI wrote its code"
+#   source: {vendor: "who made or sold it", product: "its name", url: "where from"}   # a download
+#   licence: {id: CC0-1.0}    # a download: the SPDX id where one exists
+#   date: 2026-01-31
+#   ships: true               # false for a file only the build uses
+#   placeholder: true         # until it is replaced; leave the line out otherwise
+- path: vendor/three.js
+  origin: licensed
+  source: {product: three.js, version: "0.186.1", url: https://threejs.org}
+  licence: {id: MIT}
+  tool: "esbuild 0.28.2, one plain script for play from a file"
+  date: 2026-12-15
+  ships: true
+- path: assets/hero.png
+  origin: ai
+  tool: "ComfyUI 0.48.0 txt2img (HexedTools/gen/comfy_gen.py), cutout via gen/cutout.py: weather mage hero sprite (full body, background removed with isnet-anime)"
+  model: "animagine-xl-4.0-opt"
+  date: 2026-12-15
+  ships: true
+- path: assets/hero_face.png
+  origin: ai
+  tool: "ComfyUI 0.48.0 txt2img (HexedTools/gen/comfy_gen.py), cutout via gen/cutout.py: hero HUD portrait (crop of a second render)"
+  model: "animagine-xl-4.0-opt"
+  date: 2026-12-15
+  ships: true
+- path: assets/title.jpg
+  origin: ai
+  tool: "ComfyUI 0.48.0 txt2img (HexedTools/gen/comfy_gen.py): title key art, mage on a hill over the village"
+  model: "animagine-xl-4.0-opt"
+  date: 2026-12-15
+  ships: true
+- path: assets/wolf.png
+  origin: code
+  tool: "Blender 4.5.17 Eevee render of the wolf model built by blender/monsters.py (portrait for the wave preview, map and codex)"
+  model: "claude-opus-5-5 (wrote monsters.py)"
+  date: 2026-12-15
+  ships: true
+- path: assets/salamander.png
+  origin: code
+  tool: "Blender 4.5.17 Eevee render of the salamander model built by blender/monsters.py (portrait for the wave preview, map and codex)"
+  model: "claude-opus-5-5 (wrote monsters.py)"
+  date: 2026-12-15
+  ships: true
+- path: assets/yeti.png
+  origin: code
+  tool: "Blender 4.5.17 Eevee render of the yeti model built by blender/monsters.py (portrait for the wave preview, map and codex)"
+  model: "claude-opus-5-5 (wrote monsters.py)"
+  date: 2026-12-15
+  ships: true
+- path: assets/bat.png
+  origin: code
+  tool: "Blender 4.5.17 Eevee render of the bat model built by blender/monsters.py (portrait for the wave preview, map and codex)"
+  model: "claude-opus-5-5 (wrote monsters.py)"
+  date: 2026-12-15
+  ships: true
+- path: assets/shaman.png
+  origin: code
+  tool: "Blender 4.5.17 Eevee render of the shaman model built by blender/monsters.py (portrait for the wave preview, map and codex)"
+  model: "claude-opus-5-5 (wrote monsters.py)"
+  date: 2026-12-15
+  ships: true
+- path: assets/golem.png
+  origin: code
+  tool: "Blender 4.5.17 Eevee render of the golem model built by blender/monsters.py (portrait for the wave preview, map and codex)"
+  model: "claude-opus-5-5 (wrote monsters.py)"
+  date: 2026-12-15
+  ships: true
+- path: assets/boss.png
+  origin: code
+  tool: "Blender 4.5.17 Eevee render of the boss model built by blender/monsters.py (portrait for the wave preview, map and codex)"
+  model: "claude-opus-5-5 (wrote monsters.py)"
+  date: 2026-12-15
+  ships: true
+- path: assets/monsters.js
+  origin: code
+  tool: "Blender 4.5.17, blender/monsters.py: the seven monsters as jointed meshes, exported as quantized data"
+  model: "claude-opus-5-5 (wrote monsters.py)"
+  date: 2026-12-15
+  ships: true
+- path: assets/images.js
+  origin: code
+  tool: "blender/pack_images.py: the pictures above as data URLs, so the game runs opened from disk"
+  model: "claude-opus-5-5 (wrote pack_images.py)"
+  date: 2026-12-15
+  ships: true
