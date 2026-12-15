@@ -67,6 +67,9 @@ const TITLE = '기상술사의 마을';
 const CONTROLS = ['왼쪽 클릭: 마법진 세우기 · 강화 · 융합', '오른쪽 클릭 / WASD: 기상술사 이동', 'Q 낙뢰 · E 태풍의 눈 (커서 위치)', 'Space 다음 웨이브 · F 배속 · P 일시정지 · M 음소거', 'T 공격 순서 바꾸기 · 몬스터를 누르면 정보'];
 const clock = window.GAME_CLOCK || { now: () => performance.now() / 1000 }; // a check may inject one
 const CHEAP = params.get('render') === 'cheap'; // a headless shot or check: 3D draws cheap; players never see it
+// phones (a coarse pointer) and slow machines draw lighter: no glow pass, sharper-but-fewer pixels, no monster shadows
+// (their round ground shadow stays), a smaller shadow map and two flash lights. ?lite=1 shows it on a desktop
+let LITE = !CHEAP && (matchMedia('(pointer: coarse)').matches || params.get('lite') === '1');
 let seed;
 function rng() { // mulberry32; every gameplay random call reads this, never Math.random
   seed = (seed + 0x6D2B79F5) | 0;
@@ -111,33 +114,60 @@ const RESIST_KO = { fire: '불 저항', frost: '냉기 저항 · 둔화 면역',
 // ---- Save: stars per stage, spellbook upgrades, codex, hero XP ---------------------------
 const SAVE_KEY = 'weather-mage-village-v1';
 const UPGRADES = [
-  { id: 'purse', name: '금화 주머니', desc: '지역 시작 금화 +40', icon: 'coin' },
-  { id: 'mana', name: '마나 결정', desc: '세우기·강화 비용 -6%', icon: 'gem' },
-  { id: 'reso', name: '원소 공명', desc: '모든 마법진 피해 +8%', icon: 'ring' },
-  { id: 'cata', name: '융합 촉매', desc: '융합 비용 -15%', icon: 'fuse' },
-  { id: 'staff', name: '기상술사의 지팡이', desc: '기상술사 피해·체력 +15%', icon: 'staff' },
-  { id: 'storm', name: '폭풍의 서', desc: '스킬 재사용 대기 -12%', icon: 'bolt' },
+  { id: 'purse', name: '금화 주머니', get desc() { return '지역 시작 금화 +' + tune.upg_purse; }, icon: 'coin' },
+  { id: 'mana', name: '마나 결정', get desc() { return '세우기·강화 비용 -' + Math.round(tune.upg_mana * 100) + '%'; }, icon: 'gem' },
+  { id: 'reso', name: '원소 공명', get desc() { return '모든 마법진 피해 +' + Math.round(tune.upg_reso * 100) + '%'; }, icon: 'ring' },
+  { id: 'cata', name: '융합 촉매', get desc() { return '융합 비용 -' + Math.round(tune.upg_cata * 100) + '%'; }, icon: 'fuse' },
+  { id: 'staff', name: '기상술사의 지팡이', get desc() { return '기상술사 피해·체력 +' + Math.round(tune.upg_staff * 100) + '%'; }, icon: 'staff' },
+  { id: 'storm', name: '폭풍의 서', get desc() { return '스킬 재사용 대기 -' + Math.round(tune.upg_storm * 100) + '%'; }, icon: 'bolt' },
 ];
 const UPG_COST = [1, 2, 3];
+// region feats: two side goals per region (CONFIG.stages[i].feats), one spellbook star each. s = state.stats at the win
+const FEAT = {
+  early: { ko: () => `웨이브를 ${tune.feat_early}번 조기 호출하기`, ok: s => s.early >= tune.feat_early },
+  few: { ko: () => `마법진 ${tune.feat_few_towers}개 이하로 지키기`, ok: s => s.peak <= tune.feat_few_towers },
+  fusions: { ko: () => `융합 마법 ${tune.feat_fusions}종 만들기`, ok: s => new Set(s.fusions).size >= tune.feat_fusions },
+  only2: { ko: () => `원소 ${tune.feat_max_elements}종만 써서 지키기`, ok: s => s.els.length <= tune.feat_max_elements },
+  noleak: { ko: () => '하트를 하나도 잃지 않기', ok: s => s.leaks === 0 },
+  herosafe: { ko: () => '기상술사가 한 번도 쓰러지지 않기', ok: s => s.downs === 0 },
+};
+const stageFeats = i => ((CONFIG.stages[i] && CONFIG.stages[i].feats) || []).filter(k => FEAT[k]);
 function loadSave() {
   let s = null;
   try { s = JSON.parse(localStorage.getItem(SAVE_KEY)); } catch (e) { s = null; }
   s = s || {};
-  return { stars: s.stars || [0, 0, 0, 0], upg: s.upg || {}, codex: s.codex || [], heroXp: s.heroXp || 0, seen: s.seen || [], crowns: s.crowns || [0, 0, 0, 0], endless: s.endless || 0 };
+  return { stars: s.stars || [0, 0, 0, 0], upg: s.upg || {}, codex: s.codex || [], heroXp: s.heroXp || 0, seen: s.seen || [], crowns: s.crowns || [0, 0, 0, 0], hard: s.hard || [0, 0, 0, 0], endless: s.endless || 0, // hard: 어려움 medal per region
+    feats: [0, 1, 2, 3].map(i => (s.feats && s.feats[i]) || [0, 0]), // feats: per region, which of its two feats are done
+    diff: [0, 1, 2].includes(s.diff) ? s.diff : 1, diffPicked: !!s.diffPicked, fails: s.fails || [0, 0, 0, 0], tips: s.tips || {}, snd: s.snd || { off: 0 } }; // snd.off: sound muted (M); diff 0 쉬움 1 보통 2 어려움; fails: losses in a row per region; tips: one-time hints seen
 }
 let save = loadSave();
 // ?save=demo: a mid-game save for screenshots (not written back)
-if (params.get('save') === 'demo') save = { stars: [3, 3, 2, 1], upg: { purse: 1 }, codex: ['fire+wind', 'frost+lightning'], heroXp: 300, seen: ['wolf', 'bat', 'salamander', 'yeti', 'shaman', 'golem', 'boss'], crowns: [1, 0, 0, 0], endless: 14 };
-function writeSave() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) { /* private mode: progress lives for this visit */ } }
+if (params.get('save') === 'demo') save = { stars: [3, 3, 2, 1], upg: { purse: 1 }, codex: ['fire+wind', 'frost+lightning'], heroXp: 300, seen: ['wolf', 'bat', 'salamander', 'yeti', 'shaman', 'golem', 'boss'], crowns: [1, 0, 0, 0], hard: [0, 0, 0, 0], endless: 14, feats: [[1, 0], [0, 0], [0, 0], [0, 0]],
+  diff: 1, diffPicked: true, fails: [0, 0, 0, 0], snd: { off: 0 }, tips: { build: 1, call: 1, hero: 1, upgrade: 1, fuse: 1, twopaths: 1, flyer: 1, lowlife: 1, gold: 1, speed: 1, prio: 1, boss: 1 } };
+if (params.get('diff') != null && [0, 1, 2].includes(Number(params.get('diff')))) save.diff = Number(params.get('diff')); // ?diff=0|1|2 for a look
+const DIFF_KO = ['쉬움', '보통', '어려움'];
+// a look or a check (?save=demo, ?demo=N, ?diff=N) never writes over the player's real save
+const NO_WRITE = params.get('save') === 'demo' || !!params.get('demo') || params.get('diff') != null;
+function writeSave() { if (NO_WRITE) return; try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) { /* private mode: progress lives for this visit */ } }
 const upgLv = id => save.upg[id] || 0;
-const starsTotal = () => save.stars.reduce((a, b) => a + b, 0);
+// how strongly a spellbook upgrade works in this fight: a heroic challenge only gets heroic_upg_share of it, so the crown stays a test of skill
+const upgEff = (id, mode = state && state.mode) => upgLv(id) * (mode === 'hero' ? tune.heroic_upg_share : 1);
+// spellbook stars come from region stars, crowns, feats, the codex and the endless record. All are read from saved
+// fields, so an old save gets its crown, codex and endless stars the first time it loads
+function starSources() {
+  return { stage: save.stars.reduce((a, b) => a + b, 0), crown: save.crowns.filter(Boolean).length * tune.crown_stars, hard: save.hard.filter(Boolean).length * tune.hard_clear_stars, feat: save.feats.flat().filter(Boolean).length,
+    codex: Math.floor(save.codex.length / tune.codex_star_every), endless: Math.min(tune.endless_star_max, Math.floor(save.endless / tune.endless_star_every)) };
+}
+const starsTotal = () => Object.values(starSources()).reduce((a, b) => a + b, 0);
+const starMax = () => 12 + 4 * tune.crown_stars + 4 * tune.hard_clear_stars + 8 + Math.floor(10 / tune.codex_star_every) + tune.endless_star_max;
 const starsSpent = () => UPGRADES.reduce((a, u) => a + UPG_COST.slice(0, upgLv(u.id)).reduce((x, y) => x + y, 0), 0);
+const starsFree = () => Math.max(0, starsTotal() - starsSpent());
 function heroLevelFromXp(xp) { let lv = 1, need = tune.hero_xp_level; while (xp >= need && lv < 10) { xp -= need; lv++; need *= 1.4; } return { lv, xp, need }; }
 
 // ---- 3D ---------------------------------------------------------------------------------
 const glCanvas = document.getElementById('gl');
 const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: !CHEAP, powerPreference: 'high-performance' });
-renderer.setPixelRatio(CHEAP ? 0.5 : Math.min(devicePixelRatio || 1, 2));
+renderer.setPixelRatio(CHEAP ? 0.5 : Math.min(devicePixelRatio || 1, LITE ? 1.5 : 2));
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.NoToneMapping;
 renderer.shadowMap.enabled = !CHEAP;
@@ -147,7 +177,7 @@ const camera = new THREE.PerspectiveCamera(30, W / H, 0.5, 300);
 const CAM_POS = new THREE.Vector3(1.5, 38, 25), CAM_LOOK = new THREE.Vector3(1.5, 0, 1.5);
 camera.position.copy(CAM_POS); camera.lookAt(CAM_LOOK);
 let composer = null, bloom = null;
-if (!CHEAP) {
+if (!CHEAP && !LITE) {
   composer = new THREE.EffectComposer(renderer);
   composer.addPass(new THREE.RenderPass(world, camera));
   bloom = new THREE.UnrealBloomPass(new THREE.Vector2(W, H), 0.62, 0.45, 0.88);
@@ -211,7 +241,8 @@ addEventListener('keydown', e => {
 addEventListener('keyup', e => down.delete(e.code));
 const mouse = { x: -100, y: -100, click: false, rclick: false };
 function toLogical(e) { return { x: (e.clientX - viewLeft) / viewScale, y: (e.clientY - viewTop) / viewScale }; }
-addEventListener('pointerdown', e => { startAudio(); const p = toLogical(e); mouse.x = p.x; mouse.y = p.y; if (e.button === 2) mouse.rclick = true; else mouse.click = true; });
+let lastPointer = 'mouse'; // 'touch' turns the ring menu into tap-to-pick, tap-again-to-do
+addEventListener('pointerdown', e => { startAudio(); lastPointer = e.pointerType || 'mouse'; const p = toLogical(e); mouse.x = p.x; mouse.y = p.y; if (e.button === 2) mouse.rclick = true; else mouse.click = true; });
 addEventListener('pointermove', e => { const p = toLogical(e); mouse.x = p.x; mouse.y = p.y; });
 addEventListener('contextmenu', e => e.preventDefault());
 addEventListener('blur', () => down.clear());
@@ -219,22 +250,28 @@ const inRect = (x, y, w, h) => mouse.x >= x && mouse.x <= x + w && mouse.y >= y 
 const inCircle = (x, y, r) => (mouse.x - x) ** 2 + (mouse.y - y) ** 2 <= r * r;
 
 // ---- Audio: started on first input, mute on M --------------------------------------------
-let audio = null, muted = false;
+let audio = null, muted = !!(save.snd && save.snd.off); // the mute choice is remembered in the save
 function startAudio() {
   if (!audio) {
     const ac = window.GAME_AUDIO || new (window.AudioContext || window.webkitAudioContext)(); // a check may inject one
     const out = ac.createGain(); out.gain.value = muted ? 0 : tune.volume;
-    out.connect(ac.destination);
+    // master limiter: many towers firing at once never clip
+    const comp = ac.createDynamicsCompressor();
+    comp.threshold.value = tune.mix_threshold; comp.knee.value = 24; comp.ratio.value = 6; comp.attack.value = 0.003; comp.release.value = 0.2;
+    out.connect(comp); comp.connect(ac.destination);
     const music = ac.createGain(); music.gain.value = tune.music * 0.5; music.connect(out);
+    // music layers fade in and out with the fight: pad (chords), groove (bass + hi-hat), lead (melody), tension (drums)
+    const L = {}; for (const [k, v] of [['pad', 1], ['groove', 0], ['lead', 0], ['tension', 0]]) { L[k] = ac.createGain(); L[k].gain.value = v; L[k].connect(music); }
     const len = ac.sampleRate * 2, buf = ac.createBuffer(1, len, ac.sampleRate), d = buf.getChannelData(0);
     let ns = 12345;
     for (let i = 0; i < len; i++) { ns = (ns * 1103515245 + 12345) & 0x7fffffff; d[i] = ns / 0x3fffffff - 1; }
-    audio = { ac, out, music, noise: buf, nextBeat: 0, beat: 0 };
+    audio = { ac, out, comp, music, L, noise: buf, nextBeat: 0, beat: 0, mode: 'normal', key: 0 };
   }
   if (audio.ac.state === 'suspended') audio.ac.resume();
 }
-function setMuted(m) { muted = m; if (audio) audio.out.gain.value = m ? 0 : tune.volume; }
-addEventListener('tune', () => { setMuted(muted); if (audio) audio.music.gain.value = tune.music * 0.5; });
+function applyVolume() { if (audio) { audio.out.gain.value = muted ? 0 : tune.volume; audio.music.gain.value = tune.music * 0.5; audio.comp.threshold.value = tune.mix_threshold; } }
+function setMuted(m) { muted = m; applyVolume(); if (save.snd) { save.snd.off = m ? 1 : 0; writeSave(); } }
+addEventListener('tune', applyVolume);
 function tone(freq, dur, type = 'square', vol = 0.3, slideTo = 0, delay = 0, dest = null) {
   if (!audio || muted) return;
   const t = audio.ac.currentTime + delay, o = audio.ac.createOscillator(), g = audio.ac.createGain();
@@ -256,7 +293,7 @@ const sfxGate = {};
 function sfx(name, arg = 0) {
   if (!audio || muted) return;
   const now = audio.ac.currentTime;
-  const gap = { hit: 0.06, coin: 0.05, zap: 0.07, fire: 0.12, spike: 0.15, wind: 0.3, bolt: 0.06, shield: 0.2, meteor: 0.2, steam: 0.2, die: 0.04, rain: 0.4 }[name] || 0;
+  const gap = { hit: 0.06, coin: 0.05, zap: 0.07, fire: 0.12, spike: 0.15, wind: 0.3, bolt: 0.06, shield: 0.2, meteor: 0.2, steam: 0.2, die: 0.04, rain: 0.4, resist: 0.25, seal: 0.3 }[name] || 0;
   if (gap && now - (sfxGate[name] || -1) < gap) return;
   sfxGate[name] = now;
   switch (name) {
@@ -268,7 +305,20 @@ function sfx(name, arg = 0) {
     case 'sell': [784, 587, 392].forEach((f, i) => tone(f, 0.15, 'triangle', 0.07, 0, i * 0.05)); break;
     case 'coin': tone(1320, 0.07, 'square', 0.025); tone(1760, 0.09, 'square', 0.02, 0, 0.04); break;
     case 'hit': noise(0.05, 0.06, 2600, 1.5, 'bandpass'); break;
-    case 'die': tone(420, 0.14, 'triangle', 0.07, 140); noise(0.12, 0.06, 900, 0.7); break;
+    case 'die': // each monster falls with its own voice
+      switch (arg) {
+        case 'wolf': tone(640, 0.16, 'triangle', 0.06, 280); break;
+        case 'salamander': noise(0.25, 0.08, 3200, 0.8, 'highpass', 0, null, 1200); tone(300, 0.12, 'sawtooth', 0.03, 150); break;
+        case 'yeti': tone(150, 0.3, 'square', 0.06, 75); noise(0.25, 0.08, 500, 0.7, 'lowpass'); break;
+        case 'bat': tone(2300, 0.05, 'sine', 0.04, 3300); tone(2300, 0.05, 'sine', 0.04, 3300, 0.06); break;
+        case 'shaman': [880, 660, 440].forEach((f, i) => tone(f, 0.18, 'sine', 0.035, 0, i * 0.05)); break;
+        case 'golem': noise(0.6, 0.22, 700, 0.7, 'lowpass', 0, null, 120); tone(70, 0.5, 'sine', 0.2, 35); noise(0.3, 0.1, 1500, 0.8, 'bandpass', 0.08); break;
+        case 'boss': sfx('roar'); [392, 311, 247, 196].forEach((f, i) => tone(f, 0.6, 'sawtooth', 0.06, f * 0.8, 0.3 + i * 0.2)); break;
+        default: tone(420, 0.14, 'triangle', 0.07, 140); noise(0.12, 0.06, 900, 0.7);
+      }
+      break;
+    case 'resist': tone(1250, 0.06, 'square', 0.03, 900); tone(1870, 0.08, 'triangle', 0.02, 0, 0.02); noise(0.05, 0.03, 5000, 2, 'bandpass'); break;
+    case 'seal': tone(220, 0.5, 'sawtooth', 0.07, 110); tone(233, 0.5, 'sawtooth', 0.05, 117); noise(0.5, 0.12, 900, 1.5, 'bandpass', 0, null, 250); break;
     case 'fire': noise(0.55, 0.16, 700, 0.6, 'lowpass', 0, null, 2400); tone(110, 0.4, 'sawtooth', 0.04, 60); break;
     case 'spike': [1900, 2400, 2900].forEach((f, i) => tone(f, 0.12, 'sine', 0.035, f * 0.7, i * 0.03)); break;
     case 'wind': noise(1.1, 0.12, 400, 1.2, 'bandpass', 0, null, 1400); break;
@@ -286,28 +336,50 @@ function sfx(name, arg = 0) {
     case 'wave': tone(196, 0.5, 'sawtooth', 0.06); tone(262, 0.5, 'sawtooth', 0.05, 0, 0.15); tone(392, 0.8, 'sawtooth', 0.05, 0, 0.3); noise(0.6, 0.05, 900, 0.5, 'lowpass'); break;
     case 'eye': noise(2.5, 0.2, 300, 1, 'bandpass', 0, null, 1600); tone(98, 2, 'sawtooth', 0.05, 196); break;
     case 'roar': tone(70, 1.4, 'sawtooth', 0.16, 45); noise(1.4, 0.18, 300, 0.7, 'lowpass', 0, null, 90); break;
+    case 'ready': tone(880, 0.1, 'triangle', 0.06); tone(1175, 0.16, 'triangle', 0.06, 0, 0.08); break;
     case 'level': [659, 784, 988, 1318].forEach((f, i) => tone(f, 0.3, 'triangle', 0.08, 0, i * 0.07)); break;
     case 'star': tone(880 * Math.pow(2, arg / 12), 0.45, 'triangle', 0.1); tone(1760 * Math.pow(2, arg / 12), 0.3, 'sine', 0.04, 0, 0.05); break;
     case 'win': [523, 659, 784, 1046, 1318].forEach((f, i) => tone(f, 0.6, 'triangle', 0.1, 0, i * 0.12)); break;
     case 'lose': [392, 330, 262, 196].forEach((f, i) => tone(f, 0.5, 'sawtooth', 0.07, f * 0.9, i * 0.18)); break;
   }
 }
-// music: a gentle folk loop in G (pentatonic lead over a plucked bass), tense in boss waves
+// music: a gentle folk loop in G (pentatonic lead over a plucked bass). Every voice is always
+// scheduled into its layer; musicTick(level) only fades the layers, so changes never pop.
+// level 0 준비 (between waves, menus) · 1 전투 · 2 위기 (drums) · 3 보스 (minor harmony, faster)
 const CHORDS = [[196.0, 246.9, 293.7], [164.8, 196.0, 246.9], [130.8, 164.8, 196.0], [146.8, 185.0, 220.0]];
+const BOSS_CHORDS = [[164.8, 196.0, 246.9], [130.8, 164.8, 196.0], [146.8, 185.0, 220.0], [123.5, 155.6, 185.0]];
 const LEAD = [0, 2, 4, 7, 9, 7, 4, 2, 0, 4, 7, 12, 9, 7, 4, 2];
-function musicTick(intense) {
+const MUSIC_KEY = { field: 0, forest: -2, river: 2, gate: -3 }; // semitones per region theme (the endless storm is a gate)
+const MUSIC_MIX = [[1, 0.35, 0, 0], [1, 1, 1, 0], [1, 1, 1, 1], [1, 1, 0.6, 1]]; // pad, groove, lead, tension per level
+function musicLevel() { // reads state only
+  if (!state || !state.enemies) return 0;
+  const live = state.enemies.filter(e => !e.dead && !e.leaked);
+  if (live.some(e => e.boss)) return 3;
+  const maxLives = state.mode === 'hero' ? tune.heroic_lives : tune.lives;
+  if (live.some(e => progress(e) > tune.music_crisis) || (state.lives <= maxLives * tune.music_crisis_lives && state.lives < maxLives)) return 2;
+  return live.length || (state.spawns && state.spawns.length) ? 1 : 0;
+}
+function musicKey() { if (scene !== 'play' || !state) return 0; const th = stageCfg() && stageCfg().theme; return MUSIC_KEY[th] || 0; }
+function musicTick(level) {
   if (!audio || muted || tune.music <= 0) return;
-  const ac = audio.ac, spb = 60 / (intense ? 118 : 96) / 2; // eighth notes
+  const ac = audio.ac, L = audio.L, mix = MUSIC_MIX[level] || MUSIC_MIX[0];
+  if (audio.level !== level) { audio.level = level; ['pad', 'groove', 'lead', 'tension'].forEach((k, i) => L[k].gain.setTargetAtTime(mix[i], ac.currentTime, tune.music_fade / 3)); } // ~music_fade s to settle
   if (audio.nextBeat < ac.currentTime) audio.nextBeat = ac.currentTime + 0.05;
   while (audio.nextBeat < ac.currentTime + 0.25) {
-    const b = audio.beat, t0 = audio.nextBeat - ac.currentTime, chord = CHORDS[Math.floor(b / 16) % 4];
-    if (b % 16 === 0) chord.forEach(f => tone(f, spb * 15, 'triangle', 0.022, 0, t0, audio.music));
-    if (b % 4 === 0) tone(chord[0] / 2, spb * 2.5, 'triangle', 0.1, 0, t0, audio.music);
-    if (b % 4 === 2) tone(chord[2] / 2, spb * 1.5, 'triangle', 0.06, 0, t0, audio.music);
-    if (b % 2 === 0 && (b >> 1) % 8 !== 7) tone(196 * 2 * Math.pow(2, LEAD[(b >> 1) % 16] / 12), spb * 1.8, 'sine', 0.03, 0, t0, audio.music);
-    if (b % 2 === 1) noise(0.04, 0.02, 8000, 1, 'highpass', t0, audio.music);
-    if (intense && b % 4 === 0) tone(90, 0.2, 'sine', 0.22, 40, t0, audio.music);
-    if (intense && b % 8 === 4) noise(0.12, 0.07, 1800, 0.8, 'bandpass', t0, audio.music);
+    const b = audio.beat;
+    if (b % 16 === 0) { audio.mode = level === 3 ? 'boss' : 'normal'; audio.key = musicKey(); } // harmony, tempo and key change only on a bar line
+    const boss = audio.mode === 'boss', spb = 60 / (boss ? tune.music_bpm_boss : tune.music_bpm) / 2; // eighth notes
+    const kf = Math.pow(2, audio.key / 12), t0 = audio.nextBeat - ac.currentTime, chord = (boss ? BOSS_CHORDS : CHORDS)[Math.floor(b / 16) % 4];
+    if (b % 16 === 0) chord.forEach(f => tone(f * kf, spb * 15, 'triangle', 0.022, 0, t0, L.pad));
+    if (b % 4 === 0) tone(chord[0] / 2 * kf, spb * 2.5, 'triangle', 0.1, 0, t0, L.groove);
+    if (b % 4 === 2) tone(chord[2] / 2 * kf, spb * 1.5, 'triangle', 0.06, 0, t0, L.groove);
+    if (b % 2 === 0 && (b >> 1) % 8 !== 7) {
+      const f = 196 * 2 * Math.pow(2, LEAD[(b >> 1) % 16] / 12) * kf;
+      if (boss) tone(f / 2, spb * 1.8, 'sawtooth', 0.018, 0, t0, L.lead); else tone(f, spb * 1.8, 'sine', 0.03, 0, t0, L.lead);
+    }
+    if (b % 2 === 1) noise(0.04, 0.02, 8000, 1, 'highpass', t0, L.groove);
+    if (b % 4 === 0) tone(90, 0.2, 'sine', 0.22, 40, t0, L.tension);
+    if (b % 8 === 4) noise(0.12, 0.07, 1800, 0.8, 'bandpass', t0, L.tension);
     audio.nextBeat += spb; audio.beat++;
   }
 }
@@ -690,7 +762,7 @@ function chainBolt(x1, y1, z1, x2, y2, z2, rgb = BOLT_COL, w = 0.08) { bolts.add
 
 // ---- Pooled flash lights: a fixed set, so the light count never changes the shaders -------
 const LIGHTS = [];
-for (let i = 0; i < (CHEAP ? 0 : 6); i++) { const l = new THREE.PointLight(0xffffff, 0, 9, 2); world.add(l); LIGHTS.push({ l, t: 0, max: 1, k: 0 }); }
+for (let i = 0; i < (CHEAP ? 0 : LITE ? 2 : 6); i++) { const l = new THREE.PointLight(0xffffff, 0, 9, 2); world.add(l); LIGHTS.push({ l, t: 0, max: 1, k: 0 }); }
 function flash(x, y, z, hex, k = 40, dur = 0.35, dist = 9) {
   if (!LIGHTS.length) return;
   let best = LIGHTS[0]; for (const L of LIGHTS) if (L.t < best.t) best = L;
@@ -807,7 +879,7 @@ const LAYOUTS = {
   gate: {
     paths: [[[-27, -9], [-16, -9], [-10, -4], [-4, -1], [2, -2], [6, 3], [11, 5], [15, 0], [19.5, -1]],
       [[-23, 16], [-16, 9], [-10, 5], [-4, -1], [2, -2], [6, 3], [11, 5], [15, 0], [19.5, -1]]],
-    grass: ['#3d5a3a', '#324d33', '#4a6a44', '#56744c'], dirt: '#8e8576', dirtEdge: '#4a453e', cobble: true,
+    grass: ['#3d5a3a', '#324d33', '#4a6a44', '#56744c'], dirt: '#a08866', dirtEdge: '#54463a', cobble: true, cobbleCols: ['#b39c78', '#94805f'], // warm road: grey monsters stand out at night
     fog: 0x2a3150, hemi: [0x7a84d0, 0x1c1a2a, 1.05], sun: [0xa8b6ff, 1.4, -12, 30, -8], tint: [0.78, 0.8, 0.95], bloom: 0.75,
     trees: 22, pines: 14, rocks: 14, flowers: ['#b8c4ff', '#ffe08a'], props: ['lamps', 'wall'],
   },
@@ -843,7 +915,7 @@ const onScreen = (x, z, m = 30) => { const s = toScreen(x, 0, z); return s.x > m
 // ---- Lights and the diorama root ----------------------------------------------------------
 const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 1.2); world.add(hemi);
 const sun = new THREE.DirectionalLight(0xffffff, 2); world.add(sun); world.add(sun.target);
-sun.castShadow = !CHEAP; sun.shadow.mapSize.set(2048, 2048);
+sun.castShadow = !CHEAP; sun.shadow.mapSize.setScalar(LITE ? 1024 : 2048);
 Object.assign(sun.shadow.camera, { left: -32, right: 32, top: 24, bottom: -24, near: 1, far: 90 }); sun.shadow.bias = -0.0006; sun.shadow.normalBias = 0.03;
 const mapRoot = new THREE.Group(); world.add(mapRoot);
 let mapAnim = []; // per-frame touches on the scenery (windmill, water, portal)
@@ -893,7 +965,7 @@ function groundTexture(L, paths, riverPts) {
     stroke(pts, 3.3, 'rgba(40,30,15,0.35)', 24); stroke(pts, 2.9, L.dirtEdge); stroke(pts, 2.45, L.dirt);
     for (let i = 0; i < p.n; i += 2) { // pebbles, ruts, cobbles
       const s = (r() - 0.5) * 2.0, x = p.x[i] - p.tz[i] * s, z = p.z[i] + p.tx[i] * s, [a, b] = toC(x, z);
-      if (L.cobble && i % 6 === 0) { for (let k = -2; k <= 2; k++) { const cx = p.x[i] - p.tz[i] * k * 0.48, cz = p.z[i] + p.tx[i] * k * 0.48, [u, v] = toC(cx, cz); g.fillStyle = r() < 0.5 ? '#9a9284' : '#7e776b'; g.strokeStyle = '#3e3a34'; g.lineWidth = 2; g.beginPath(); g.ellipse(u, v, 6 + r() * 3, 5 + r() * 2, r() * 3, 0, 7); g.fill(); g.stroke(); } }
+      if (L.cobble && i % 6 === 0) { for (let k = -2; k <= 2; k++) { const cx = p.x[i] - p.tz[i] * k * 0.48, cz = p.z[i] + p.tx[i] * k * 0.48, [u, v] = toC(cx, cz); g.fillStyle = r() < 0.5 ? (L.cobbleCols || ['#9a9284'])[0] : (L.cobbleCols || [0, '#7e776b'])[1]; g.strokeStyle = '#3e3a34'; g.lineWidth = 2; g.beginPath(); g.ellipse(u, v, 6 + r() * 3, 5 + r() * 2, r() * 3, 0, 7); g.fill(); g.stroke(); } }
       else { g.fillStyle = r() < 0.5 ? 'rgba(255,240,210,0.22)' : 'rgba(60,40,20,0.2)'; g.beginPath(); g.ellipse(a, b, 2 + r() * 5, 1.5 + r() * 3, r() * 3, 0, 7); g.fill(); }
     }
   }
@@ -936,10 +1008,21 @@ function placeSpots(paths) { // build circles beside the road: deterministic gre
   }
   return spots;
 }
+// the ground picture is the same every visit to a region (lrng(91)), so each region draws it once and keeps it
+const GROUND_TEX = {};
+// free the old diorama's GPU buffers before a new one is built: restarting again and again must not pile up memory
+function disposeMapRoot() {
+  const shared = new Set([...Object.values(GEO), flatPlane]);
+  mapRoot.traverse(o => {
+    if (o.isInstancedMesh && o.dispose) o.dispose();
+    if (o.geometry && !shared.has(o.geometry)) o.geometry.dispose();
+    for (const m of [].concat(o.material || [])) if (m.dispose && !toonCacheHas(m)) m.dispose(); // textures stay: the ground one is cached
+  });
+}
 function buildMap(theme) {
-  mapRoot.clear(); mapAnim = [];
+  disposeMapRoot(); mapRoot.clear(); mapAnim = [];
   LAYOUT = LAYOUTS[theme]; const L = LAYOUT;
-  if (typeof RIM !== 'undefined') { RIM.amount.value = theme === 'gate' ? 0.55 : 0.4; RIM.color.value.set(theme === 'gate' ? 0xb8c8ff : 0xffebcc); }
+  if (typeof RIM !== 'undefined') { RIM.amount.value = theme === 'gate' ? tune.rim_night : tune.rim_day; RIM.color.value.set(theme === 'gate' ? 0xffb878 : 0xffebcc); } // night: a warm outline so monsters pop off the blue road
   camera.position.copy(CAM_POS); camera.lookAt(CAM_LOOK); camera.updateMatrixWorld(); // projections below need the real view
   PATHS = L.paths.map(buildPath);
   if (L.river) L.riverD = densify(L.river);
@@ -950,7 +1033,7 @@ function buildMap(theme) {
   if (bloom) bloom.strength = L.bloom;
   SPOTS = placeSpots(PATHS);
   // ground
-  const ground = new THREE.Mesh(new THREE.PlaneGeometry(64, 36), new THREE.MeshLambertMaterial({ map: groundTexture(L, PATHS, L.river ? L.riverD : null) }));
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(64, 36), new THREE.MeshLambertMaterial({ map: GROUND_TEX[theme] || (GROUND_TEX[theme] = groundTexture(L, PATHS, L.river ? L.riverD : null)) }));
   ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true; mapRoot.add(ground);
   const B = Batch(), r = lrng(theme.length * 131 + 5);
   const leafCols = theme === 'forest' ? [0x3f7a34, 0x4f8a3a, 0x2f6a30, 0x6a9a3a] : theme === 'gate' ? [0x2f5a40, 0x3a6a48, 0x284a3a] : [0x5aa040, 0x6db44a, 0x4c9038, 0x86c050];
@@ -1025,18 +1108,37 @@ function buildMap(theme) {
 function towerName(t) { return t.fusion ? CONFIG.fusions[t.key].name + (t.lv === 2 ? ' · 각성' : '') : CONFIG.towers[t.els[0]].name[t.lv - 1]; }
 function towerKind(t) { return t.fusion ? FUSION_KIND[t.key] : t.els[0]; }
 function towerStats(t) {
-  const cfg = t.fusion ? CONFIG.fusions[t.key] : CONFIG.towers[t.els[0]];
+  const base = t.fusion ? CONFIG.fusions[t.key] : CONFIG.towers[t.els[0]];
+  const cfg = (t.fusion && t.lv === 2 && base.awake) ? { ...base, ...base.awake } : base; // an awakened fusion gets its own trait
   let mult = t.fusion ? (t.lv === 2 ? tune.fusion2_mult : 1) : [1, tune.lv2_mult, tune.lv3_mult][t.lv - 1];
-  mult *= 1 + 0.08 * upgLv('reso');
+  mult *= 1 + tune.upg_reso * upgEff('reso');
   const lvl = t.fusion ? t.lv : t.lv; // range grows with level for both
   return { ...cfg, mult, dmg: cfg.dmg * mult, r: cfg.r * (1 + tune.range_per_level * (lvl - 1)) };
 }
-function costMult() { return 1 - 0.06 * upgLv('mana'); }
+function costMult() { return 1 - tune.upg_mana * upgEff('mana'); }
 const costBuild = () => Math.round(tune.build_cost * costMult());
 const costUp = t => Math.round((t.lv === 1 ? tune.lv2_cost : tune.lv3_cost) * costMult());
-const costFusion = () => Math.round(tune.fusion_cost * costMult() * (1 - 0.15 * upgLv('cata')));
-const costAwaken = () => Math.round(tune.fusion2_cost * costMult() * (1 - 0.15 * upgLv('cata')));
+const costFusion = () => Math.round(tune.fusion_cost * costMult() * (1 - tune.upg_cata * upgEff('cata')));
+const costAwaken = () => Math.round(tune.fusion2_cost * costMult() * (1 - tune.upg_cata * upgEff('cata')));
 const sellValue = t => Math.floor(t.spent * tune.sell_refund);
+// ---- numbers for the circle menu and card: damage, pace in words, range, and whether it reaches flyers
+const NO_AIR = { frost: 1, earth: 1, icewall: 1 };           // kinds that only call enemiesNear(..., false) or hold the road
+const NONSTOP = { sandstorm: 1, earth: 1, icewall: 1, plasma: 1 }; // kinds that hit every moment instead of on a cast timer
+const FUSION_ROLE = { firenado: '길을 거슬러 태우는 범위 공격', blizzard: '넓게 크게 느리게', thundernado: '밀어내며 번개 연쇄', sandstorm: '적이 받는 피해 증가', geyser: '큰 한 방 + 띄우기',
+  plasma: '단단한 적 하나를 오래 지진다 (골렘·마왕)', lava: '길에 용암 장판', stormcloud: '넓은 비와 번개', icewall: '길을 막고 얼린다', shockwall: '길을 막고 멈춰 세운다' };
+/** Pace of a circle in words, from its seconds between casts. */
+function speedWord(t, kind) { if (NONSTOP[kind] || !(t > 0)) return '끊김 없이'; return t <= tune.ui_fast_t ? '빠름' : t >= tune.ui_slow_t ? '느림' : '보통'; }
+/** One line of a circle's numbers: damage, pace, range, flyers. */
+function statLine(kind, st) { return '피해 ' + Math.round(st.dmg) + ' · ' + speedWord(st.t, kind) + ' · 사거리 ' + st.r.toFixed(1) + ' · ' + (NO_AIR[kind] ? '하늘 ✕' : '하늘 ○'); }
+/** Draws s word-wrapped into maxW, at most two lines (the second shrinks to fit). Returns the lines used. */
+function wrapText(s, x, y, maxW, size, color, weight = 500, lh = size * 1.35) {
+  const words = s.split(' '); let a = '', i = 0;
+  for (; i < words.length; i++) { const nx = a ? a + ' ' + words[i] : words[i]; if (a && measure(nx, size, weight) > maxW) break; a = nx; }
+  const b = words.slice(i).join(' ');
+  text(a, x, y, size, color, 'left', weight);
+  if (b) { const bs = Math.max(size * 0.8, Math.min(size, size * maxW / measure(b, size, weight))); text(b, x, y + lh, bs, color, 'left', weight); return 2; }
+  return 1;
+}
 
 const GREY = new THREE.MeshBasicMaterial({ color: 0x444455 });
 function buildTowerModel(t) {
@@ -1246,7 +1348,7 @@ function spawnStorm(t, kind, st, target) {
         if (wide) { applySlow(en, st.slow); hurt(en, st.dmg * dt, ['frost', 'wind'], t); }
         else {
           hurt(en, st.dmg * dt, kind === 'firenado' ? ['fire', 'wind'] : kind === 'thundernado' ? ['lightning', 'wind'] : ['wind'], t);
-          if (!en.boss && !en.noPush && en.path === s.path) en.d = Math.max(0, en.d - st.push * dt * (en.kind === 'golem' ? 0.3 : 1));
+          if (en.path === s.path) pushBack(en, st.push * dt * (en.kind === 'golem' ? 0.3 : 1));
           if (kind === 'firenado') burn(en, tune.burn_dps * st.mult, tune.burn_time);
         }
       }
@@ -1290,7 +1392,7 @@ function initTowerPersistents(t) { // things that live as long as the tower: fie
 }
 function rockSpikes(t, b) {
   const st = towerStats(t);
-  for (const en of enemiesNear(b.x, b.z, 1.8, false)) { hurt(en, st.dmg, ['earth'], t); if (!en.boss) en.d = Math.max(0, en.d - 1.0); }
+  for (const en of enemiesNear(b.x, b.z, 1.8, false)) { hurt(en, st.dmg, ['earth'], t); pushBack(en, 1.0); }
   const g = new THREE.Group(); g.position.set(b.x, 0, b.z); world.add(g); const ms = [];
   for (let i = 0; i < 7; i++) { const a = i / 7 * Math.PI * 2; const m = new THREE.Mesh(GEO.cone, toon(0x9a7a50)); m.position.set(Math.cos(a) * 1.7, 0, Math.sin(a) * 1.7); m.rotation.set(Math.sin(a) * 0.4, 0, -Math.cos(a) * 0.4); g.add(m); ms.push(m); }
   elBurst(b.x, 0.3, b.z, 'earth', 16, 4, 0.25, 0.7, 8); shockRing(b.x, b.z, [1, 0.7, 0.3], 4.2, 0.4);
@@ -1314,6 +1416,19 @@ function plasmaBeam(t) {
 const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3();
 function updateTower(t, dt) {
   const time = state.t; animateTower(t, time);
+  // the storm lord's seal: a purple ring warns, then the seal lands (cancelled if no storm lord is left)
+  if (t.sealWarn > 0) {
+    t.sealWarn -= dt; t.sealRingT = (t.sealRingT || 0) - dt;
+    if (t.sealRingT <= 0) { t.sealRingT = 0.3; shockRing(t.x, t.z, [0.7, 0.3, 1], 2.4, 0.3); }
+    if (t.sealWarn <= 0) {
+      t.sealWarn = 0;
+      if (state.enemies.some(e => e.boss && !e.dead && !e.leaked)) {
+        const f = t.sealFrom || { x: t.x, y: 8, z: t.z };
+        t.silenced = tune.boss_silence_len; t.sealHits = 0;
+        bolts.add(f.x, f.y, f.z, t.x, t.topY, t.z, [0.7, 0.3, 1.0], 0.5, 0.16, 0.12); flash(t.x, 2, t.z, 0x9040ff, 50, 0.5, 8); sfx('seal'); addPop(t.x, t.topY + 1, t.z, '봉인!', '#c79bff', 20);
+      }
+    }
+  }
   if (t.silenced > 0) { t.silenced -= dt; if (t.aura) t.aura.update(time, false, dt); if (t.barrier) updateBarrier(t.barrier, dt, time); if (t.beam) t.beam.g.visible = false; return; }
   const k = towerKind(t), st = towerStats(t), r = st.r;
   t.cd -= dt;
@@ -1340,10 +1455,10 @@ function updateTower(t, dt) {
     case 'lightning': {
       if (t.cd > 0) break; const tg = pickTarget(t, enemiesNear(t.x, t.z, r)); if (!tg) break; t.cd = st.t;
       const hitList = [tg]; let last = tg;
-      for (let i = 0; i < st.chain + (t.lv - 1); i++) { const nx = enemiesNear(last.x, last.z, 2.7).filter(e => !hitList.includes(e)).sort((a, b) => Math.hypot(a.x - last.x, a.z - last.z) - Math.hypot(b.x - last.x, b.z - last.z))[0]; if (!nx) break; hitList.push(nx); last = nx; }
+      for (let i = 0; i < st.chain + Math.floor((t.lv - 1) * tune.chain_per_level); i++) { const nx = enemiesNear(last.x, last.z, 2.7).filter(e => !hitList.includes(e)).sort((a, b) => Math.hypot(a.x - last.x, a.z - last.z) - Math.hypot(b.x - last.x, b.z - last.z))[0]; if (!nx) break; hitList.push(nx); last = nx; }
       let from = top(), dmg = st.dmg;
       if (t.lv === 3) bolts.add(tg.x, 14, tg.z, tg.x, tg.y + tg.h * 0.5, tg.z, BOLT_WHITE, 0.3, 0.14, 0.1);
-      hitList.forEach(en => { chainBolt(from.x, from.y, from.z, en.x, en.y + en.h * 0.5, en.z, BOLT_COL, 0.07 + 0.02 * t.lv); hurt(en, dmg, ['lightning'], t); burst(en.x, en.y + en.h * 0.5, en.z, [0.8, 0.6, 1], 5, 3, 0.15, 0.3, 2); from = { x: en.x, y: en.y + en.h * 0.5, z: en.z }; dmg *= 0.85; });
+      hitList.forEach(en => { chainBolt(from.x, from.y, from.z, en.x, en.y + en.h * 0.5, en.z, BOLT_COL, 0.07 + 0.02 * t.lv); hurt(en, dmg, ['lightning'], t); burst(en.x, en.y + en.h * 0.5, en.z, [0.8, 0.6, 1], 5, 3, 0.15, 0.3, 2); from = { x: en.x, y: en.y + en.h * 0.5, z: en.z }; dmg *= tune.chain_falloff; });
       flash(t.x, t.topY + 1, t.z, 0xb090ff, 30, 0.2, 7); sfx('zap'); break;
     }
     case 'earth': {
@@ -1351,7 +1466,7 @@ function updateTower(t, dt) {
       break;
     }
     case 'sandstorm': {
-      for (const en of enemiesNear(t.x, t.z, r)) { if (en.fly && en.groundT <= 0) en.groundT = 0.6; applySlow(en, st.slow); en.ampT = 0.25; hurt(en, st.dmg * dt, ['earth', 'wind'], t); }
+      for (const en of enemiesNear(t.x, t.z, r)) { if (en.fly && en.groundT <= 0) en.groundT = 0.6; applySlow(en, st.slow); en.ampV = en.ampT >= 0.25 ? Math.max(en.ampV || 0, st.amp) : st.amp; en.ampT = 0.25; hurt(en, st.dmg * dt, ['earth', 'wind'], t); }
       break;
     }
     case 'geyser': {
@@ -1382,7 +1497,7 @@ function updateTower(t, dt) {
     case 'stormcloud': {
       const c = t.cloud; if (!c) break;
       for (const en of enemiesNear(c.x, c.z, r * 0.75, false)) applySlow(en, st.slow);
-      if (t.cd <= 0) { const list = enemiesNear(c.x, c.z, r * 0.85); if (list.length) { t.cd = st.t; const en = list[Math.floor(vrng() * list.length)];
+      if (t.cd <= 0) { const list = enemiesNear(c.x, c.z, r * 0.85); if (list.length) { t.cd = st.t; const en = list[Math.floor(rng() * list.length)]; // which foe the bolt hits is gameplay: seeded rng
         bolts.add(c.x + (vrng() - 0.5) * 2, 4.3, c.z + (vrng() - 0.5) * 2, en.x, en.y + en.h * 0.5, en.z, [0.75, 0.7, 1.0], 0.22, 0.11, 0.12); hurt(en, st.dmg, ['lightning', 'frost'], t); c.strike(); flash(en.x, 2, en.z, 0xa0a0ff, 25, 0.15, 6); burst(en.x, 0.3, en.z, [0.7, 0.8, 1], 6, 3, 0.15, 0.4, 3); sfx('zap'); if (vrng() < 0.2) sfx('rain'); } }
       break;
     }
@@ -1499,7 +1614,7 @@ function makeMonster(kind, size) {
     const e = Math.max(m.e[0], m.e[1], m.e[2]); if (e > 0) { mat.emissive.setRGB(m.e[0] / e, m.e[1] / e, m.e[2] / e); mat.emissiveIntensity = e * tune.monster_glow; }
     mat.userData.base = mat.color.clone(); addRim(mat); return mat;
   });
-  for (const c of P.chunks) { const mesh = new THREE.Mesh(c.geo, mats[c.mat]); mesh.castShadow = !CHEAP; nodes[c.node].add(mesh); }
+  for (const c of P.chunks) { const mesh = new THREE.Mesh(c.geo, mats[c.mat]); mesh.castShadow = !CHEAP && !LITE; nodes[c.node].add(mesh); }
   const sc = size * P.fit * tune.monster_scale; root.scale.setScalar(sc);
   const sh = new THREE.Mesh(flatPlane, shadowMat); sh.scale.setScalar(size * 0.6); sh.position.y = 0.035; sh.renderOrder = 1;
   world.add(root); world.add(sh);
@@ -1517,13 +1632,17 @@ function animateMonster(en, walk, move, t) {
 }
 function tintMonster(en, r, g, b) { for (const m of en.mats) m.color.setRGB(m.userData.base.r * r, m.userData.base.g * g, m.userData.base.b * b); }
 function disposeMonster(en) { world.remove(en.s); world.remove(en.sh); for (const m of en.mats) m.dispose(); }
+const diffHp = () => [tune.diff_easy_hp, 1, tune.diff_hard_hp][state.diff ?? 1]; // enemy HP for 쉬움 / 보통 / 어려움
 function spawnEnemy(kind, pathIdx) {
   const def = ENEMY[kind], st = stageCfg();
-  const hp = tune[kind + '_hp'] * st.hp * (1 + tune.hp_wave_growth * Math.max(0, state.wave - 1)) * (state.mode === 'hero' ? tune.heroic_hp : 1);
+  // m = stage hp x wave growth (endless_hp is already st.hp in the endless storm); heroic stays out so kill gold is the same on every difficulty
+  const m = st.hp * (1 + tune.hp_wave_growth * Math.max(0, state.wave - 1));
+  const hp = tune[kind + '_hp'] * m * (state.mode === 'hero' ? tune.heroic_hp : 1) * diffHp(); // difficulty stays out of the kill gold too
   const p = PATHS[pathIdx % PATHS.length];
   const en = { kind, def, path: pathIdx % PATHS.length, d: 0, off: (rng() - 0.5) * (def.boss ? 0 : 1.1), x: p.x[0], y: 0, z: p.z[0], vx: 0, vz: 0, hp, max: hp,
     fly: !!def.fly, h: def.size, dead: false, leaked: false, slowNext: 0, slow: 0, stun: 0, burnT: 0, burnDps: 0, groundT: 0, ampT: 0, lift: 0, holdBy: null, hurtT: 0,
-    healT: tune.shaman_heal_time * (0.5 + rng() * 0.5), summonT: tune.boss_summon_time, silenceT: tune.boss_silence_time * 0.6, shownT: 0, deadT: 0, phase: rng() * 6, phase0: vrng() * 6, move: 0, boss: !!def.boss };
+    healT: tune.shaman_heal_time * (0.5 + rng() * 0.5), summonT: tune.boss_summon_time, silenceT: tune.boss_silence_time * 0.6, shownT: 0, deadT: 0, phase: rng() * 6, phase0: vrng() * 6, move: 0, boss: !!def.boss, rage: false, roarT: 0 };
+  en.bounty = Math.round(def.gold * Math.min(tune.bounty_max, 1 + tune.bounty_hp_share * Math.max(0, m - 1)));
   Object.assign(en, makeMonster(kind, def.size));
   hideViews(en, ['s', 'sh', 'mats', 'nodes']);
   state.enemies.push(en);
@@ -1531,32 +1650,56 @@ function spawnEnemy(kind, pathIdx) {
   if (en.boss) { banner('폭풍 마왕이 나타났다!', '#d7b4ff', 3); sfx('roar'); state.shake = 0.5; events.push({ t: state.t, what: 'boss' }); }
   return en;
 }
+// knock an enemy back along its path. Each enemy can only be pushed push_budget units in its life, and never back
+// behind push_floor of the path, so wind and a healer can never hold a wave at the gate forever
+function pushBack(en, amt) {
+  if (en.boss || en.noPush || amt <= 0) return;
+  const room = Math.max(0, tune.push_budget - (en.pushed || 0)), floor = PATHS[en.path].len * tune.push_floor;
+  const nd = Math.max(Math.min(en.d, floor), en.d - Math.min(amt, room));
+  en.pushed = (en.pushed || 0) + (en.d - nd); en.d = nd;
+}
 function applySlow(en, s) { if (!en.def.noslow) en.slowNext = Math.max(en.slowNext, s); }
 function stun(en, s) { if (!en.boss) en.stun = Math.max(en.stun, s); else en.stun = Math.max(en.stun, s * 0.25); }
 function burn(en, dps, time) { if (en.def.resist === 'fire') dps *= tune.resist_mult; en.burnDps = Math.max(en.burnDps, dps); en.burnT = Math.max(en.burnT, time); }
 function hurt(en, amt, els, src) {
   if (en.dead || en.leaked || amt <= 0) return;
   let m = 0; for (const e of els) m = Math.max(m, en.def.resist === e ? tune.resist_mult : 1);
-  if (en.ampT > 0) m *= 1 + CONFIG.fusions['earth+wind'].amp;
+  if (en.ampT > 0) m *= 1 + (en.ampV || CONFIG.fusions['earth+wind'].amp);
   const d = amt * m; en.hp -= d; en.shownT = 2.5; if (d > 2) en.hurtT = 0.08;
+  // say a resist out loud (ping + grey '저항'), at most once per gap per monster; d > 2 keeps aura ticks quiet
+  if (m < 1 && d > 2 && src && (en.resistPopT || 0) <= 0) { sfx('resist'); addPop(en.x, en.y + en.h + 0.4, en.z, '저항', '#9aa4b8', 13, 0.7); en.resistPopT = tune.ui_resist_pop_gap; }
   if (src && src.dealt != null) src.dealt += d;
-  if (en.hp <= 0) killEnemy(en);
+  if (en.hp <= 0) { if (src && src.kills != null) src.kills++; killEnemy(en); }
 }
 function killEnemy(en) {
   en.dead = true; en.deadT = 0.4;
-  state.gold += en.def.gold; state.stats.kills++;
-  addPop(en.x, en.y + en.h * 0.9, en.z, '+' + en.def.gold, '#ffd75a', 18);
+  const g = en.bounty || en.def.gold;
+  state.gold += g; state.stats.kills++;
+  addPop(en.x, en.y + en.h * 0.9, en.z, '+' + g, '#ffd75a', 18, 0.7); coinFly(en.x, en.y + en.h * 0.6, en.z, g);
   heroXp(en.def.xp);
   const col = { wolf: [0.6, 0.6, 0.7], salamander: [1, 0.4, 0.1], yeti: [0.6, 0.85, 1], bat: [0.7, 0.3, 0.9], shaman: [0.4, 1, 0.4], golem: [1, 0.55, 0.2], boss: [0.7, 0.4, 1] }[en.kind];
   burst(en.x, en.y + en.h * 0.4, en.z, col, en.boss ? 80 : 14, en.boss ? 9 : 4, 0.28, 0.7, 5);
   burst(en.x, en.y + en.h * 0.5, en.z, [1, 0.85, 0.3], 4, 3, 0.18, 0.6, 6);
-  sfx('die'); sfx('coin');
+  sfx('die', en.kind); sfx('coin');
   events.push({ t: state.t, what: 'kill', kind: en.kind });
   if (en.boss) { state.shake = 0.8; flash(en.x, 3, en.z, 0xc0a0ff, 80, 1, 14); shockRing(en.x, en.z, [0.7, 0.5, 1], 12, 1.0); }
+  // the final blow: the storm lord, or the last enemy of the last wave, freezes the world a beat, then slow motion
+  const finale = !state.slowT && !state.stopT && (en.boss || (state.mode !== 'endless' && state.wave >= stageCfg().waves.length && !state.spawns.length && !state.enemies.some(e => e !== en && !e.dead && !e.leaked)));
+  if (finale) {
+    state.stopT = en.boss ? tune.hitstop_boss : tune.hitstop_last; state.slowT = tune.finale_slow_time; state.slowFocus = { x: en.x, z: en.z };
+    if (!en.boss) { shockRing(en.x, en.z, [1, 0.9, 0.5], 7, 0.9); flash(en.x, 2, en.z, 0xfff0c0, 50, 0.8, 10); }
+    events.push({ t: state.t, what: 'finale', boss: !!en.boss });
+  }
+  // last stand: when the last storm lord falls, its minions fall with it (their gold still counts)
+  let routed = false;
+  if (en.boss && tune.boss_last_stand && !state.enemies.some(o => o.boss && o !== en && !o.dead && !o.leaked) && !state.spawns.some(s => ENEMY[s.kind].boss))
+    for (const o of state.enemies) if (o !== en && !o.dead && !o.leaked) { killEnemy(o); routed = true; }
+  if (finale && en.boss) banner(routed ? '폭풍 마왕을 물리쳤다! 졸개들이 흩어진다' : '폭풍 마왕을 물리쳤다!', '#d7b4ff', 2.4);
 }
 function leakEnemy(en) {
-  en.leaked = true; en.deadT = 0.3; state.lives = Math.max(0, state.lives - en.def.lives); state.stats.leaks += en.def.lives;
+  en.leaked = true; en.deadT = 0.3; state.lives = Math.max(0, state.lives - en.def.lives); state.stats.leaks += en.def.lives; state.stats.leakBy[en.kind] = (state.stats.leakBy[en.kind] || 0) + en.def.lives;
   sfx('leak'); state.shake = Math.max(state.shake, 0.3); state.leakFlash = 0.6;
+  addPop(en.x, 2.2, en.z, '하트 -' + en.def.lives, '#ff6a7a', 24, 1.4); state.heartBump = tune.ui_heart_bump; // say where it got through, and swell the heart counter
   burst(en.x, 1, en.z, [0.7, 0.4, 1], 12, 4, 0.25, 0.6, 3);
   events.push({ t: state.t, what: 'leak', kind: en.kind, lives: state.lives });
 }
@@ -1564,11 +1707,12 @@ function updateEnemy(en, dt) {
   if (en.dead || en.leaked) { en.deadT -= dt; const k = Math.max(0, en.deadT / 0.4); en.s.scale.set(en.sc * (1 + (1 - k) * 0.4), en.sc * k, en.sc * (1 + (1 - k) * 0.4)); tintMonster(en, 1 + (1 - k) * 2, 1 + (1 - k) * 2, 1 + (1 - k) * 2); en.sh.scale.setScalar(en.h * 0.6 * k); return en.deadT > 0; }
   const def = en.def, p = PATHS[en.path];
   en.slow = en.slowNext; en.slowNext = 0;
-  en.stun = Math.max(0, en.stun - dt); en.groundT = Math.max(0, en.groundT - dt); en.ampT = Math.max(0, en.ampT - dt); en.hurtT = Math.max(0, en.hurtT - dt); en.shownT -= dt; en.lift = Math.max(0, en.lift - dt);
+  en.stun = Math.max(0, en.stun - dt); en.groundT = Math.max(0, en.groundT - dt); en.ampT = Math.max(0, en.ampT - dt); en.hurtT = Math.max(0, en.hurtT - dt); en.resistPopT = Math.max(0, (en.resistPopT || 0) - dt); en.shownT -= dt; en.lift = Math.max(0, en.lift - dt); en.healCd = Math.max(0, (en.healCd || 0) - dt);
   if (en.burnT > 0) { en.burnT -= dt; hurt(en, en.burnDps * dt, ['burn'], null); if (vrng() < 0.35) fx.add({ x: en.x + (vrng() - 0.5) * 0.5, y: en.y + vrng() * en.h * 0.8, z: en.z, vx: 0, vy: 1.5, vz: 0, life: 0.5, max: 0.5, size: 0.14, r: 2.2, g: 0.7, b: 0.1, grav: -1 }); if (en.burnT <= 0) en.burnDps = 0; if (en.dead) return true; }
   const air = en.fly && en.groundT <= 0;
   let speed = tune[en.kind + '_speed'] * (1 - (def.noslow ? 0 : Math.min(0.8, en.slow)));
-  if (en.stun > 0 || en.lift > 0) speed = 0;
+  if (en.boss) speed *= en.rage ? tune.boss_rage_speed : 1;
+  if (en.stun > 0 || en.lift > 0 || en.roarT > 0) speed = 0;
   // held by a barrier, the hero, or the eye of the storm
   if (en.holdBy && en.holdBy !== 'eye') { const h = en.holdBy; if ((h.alive === false) || (h === state.hero && (h.dead || Math.hypot(h.x - en.x, h.z - en.z) > 1.7))) { if (h === state.hero) h.holds--; en.holdBy = null; } }
   if (en.holdBy === 'eye') en.holdBy = null;
@@ -1590,12 +1734,18 @@ function updateEnemy(en, dt) {
   const flyY = air ? 1.7 + 0.15 * Math.sin(state.t * 5 + en.phase) : 0;
   en.y += (flyY - en.y) * Math.min(1, dt * 6);
   // shaman heals; the storm lord summons and silences
-  if (def.heal) { en.healT -= dt; if (en.healT <= 0) { en.healT = tune.shaman_heal_time; let healed = 0; for (const o of state.enemies) if (!o.dead && !o.leaked && Math.hypot(o.x - en.x, o.z - en.z) < 3 && o.hp < o.max) { o.hp = Math.min(o.max, o.hp + tune.shaman_heal * stageCfg().hp); healed++; burst(o.x, o.y + o.h * 0.6, o.z, [0.3, 1, 0.4], 4, 2, 0.2, 0.6, -1); }
+  if (def.heal) { en.healT -= dt; if (en.healT <= 0) { en.healT = tune.shaman_heal_time; let healed = 0; for (const o of state.enemies) if (!o.dead && !o.leaked && Math.hypot(o.x - en.x, o.z - en.z) < 3 && o.hp < o.max && !(o.healCd > 0)) { o.hp = Math.min(o.max, o.hp + tune.shaman_heal * stageCfg().hp); o.healCd = tune.shaman_heal_time; healed++; burst(o.x, o.y + o.h * 0.6, o.z, [0.3, 1, 0.4], 4, 2, 0.2, 0.6, -1); }
     shockRing(en.x, en.z, [0.3, 1, 0.4], 6, 0.6); if (healed) sfx('heal'); } }
   if (en.boss) {
-    en.summonT -= dt; if (en.summonT <= 0) { en.summonT = tune.boss_summon_time; for (let i = 0; i < 3; i++) { const b = spawnEnemy('bat', en.path); b.d = Math.max(0, en.d - 1 - i * 0.6); b.off = (i - 1) * 0.7; } burst(en.x, 3, en.z, [0.6, 0.3, 1], 30, 6, 0.3, 0.8, 0); sfx('roar'); }
-    en.silenceT -= dt; if (en.silenceT <= 0) { en.silenceT = tune.boss_silence_time; let best = null, bd = 8; for (const t of state.towers) { const d = Math.hypot(t.x - en.x, t.z - en.z); if (d < bd && t.silenced <= 0) { bd = d; best = t; } }
-      if (best) { best.silenced = tune.boss_silence_len; bolts.add(en.x, en.h * 0.8, en.z, best.x, best.topY, best.z, [0.7, 0.3, 1.0], 0.5, 0.16, 0.12); flash(best.x, 2, best.z, 0x9040ff, 50, 0.5, 8); sfx('bolt'); addPop(best.x, best.topY + 1, best.z, '봉인!', '#c79bff', 20); } }
+    // phase 2: below boss_rage_at of its HP it roars in place, then walks faster, summons sooner and seals more circles
+    if (!en.rage && en.hp <= en.max * tune.boss_rage_at) { en.rage = true; en.roarT = tune.boss_rage_roar; banner('폭풍 마왕이 분노했다!', '#ff9ad0', 2.5); state.shake = Math.max(state.shake, 0.6); flash(en.x, 3, en.z, 0xff60c0, 70, 0.8, 14); shockRing(en.x, en.z, [1, 0.35, 0.8], 9, 0.9); sfx('roar'); events.push({ t: state.t, what: 'rage' }); }
+    if (en.roarT > 0) { en.roarT = Math.max(0, en.roarT - dt); if (vrng() < 0.5) fx.add({ x: en.x + (vrng() - 0.5) * 2.5, y: en.h * (0.2 + vrng() * 0.8), z: en.z + (vrng() - 0.5) * 2.5, vx: 0, vy: 3, vz: 0, life: 0.7, max: 0.7, size: 0.3, r: 1.6, g: 0.4, b: 1.2, grav: -1 }); }
+    en.summonT -= dt; if (en.summonT <= 0) { en.summonT = tune.boss_summon_time * (en.rage ? tune.boss_rage_summon : 1); for (let i = 0; i < 3; i++) { const b = spawnEnemy('bat', en.path); b.d = Math.max(0, en.d - 1 - i * 0.6); b.off = (i - 1) * 0.7; } burst(en.x, 3, en.z, [0.6, 0.3, 1], 30, 6, 0.3, 0.8, 0); sfx('roar'); }
+    // seal telegraph: mark the nearest circles with a purple ring; the seal lands boss_silence_warn s later (updateTower)
+    en.silenceT -= dt; if (en.silenceT <= 0) { en.silenceT = tune.boss_silence_time;
+      const near = state.towers.map(t => ({ t, d: Math.hypot(t.x - en.x, t.z - en.z) })).filter(o => o.d < 8 && o.t.silenced <= 0 && !(o.t.sealWarn > 0)).sort((a, b) => a.d - b.d || a.t.x - b.t.x || a.t.z - b.t.z).slice(0, en.rage ? tune.boss_rage_seals : 1);
+      for (const { t } of near) { t.sealWarn = Math.max(0.001, tune.boss_silence_warn); t.sealRingT = 0; t.sealFrom = { x: en.x, y: en.h * 0.8, z: en.z }; addPop(t.x, t.topY + 1.2, t.z, '!', '#c79bff', 26); }
+      if (near.length) sfx('roar'); }
     if (vrng() < 0.4) fx.add({ x: en.x + (vrng() - 0.5) * 2, y: en.h * (0.3 + vrng() * 0.7), z: en.z, vx: 0, vy: 1, vz: 0, life: 1, max: 1, size: 0.25, r: 0.8, g: 0.4, b: 1.6, grav: -0.5 });
     if (vrng() < 0.03) bolts.add(en.x + (vrng() - 0.5) * 2, en.h, en.z, en.x + (vrng() - 0.5) * 3, en.h * 0.3, en.z + (vrng() - 0.5), [0.75, 0.5, 1], 0.15, 0.05, 0.25);
   }
@@ -1610,6 +1760,7 @@ function updateEnemy(en, dt) {
   en.sh.position.set(en.x, 0.035, en.z); en.sh.scale.setScalar(en.h * (air ? 0.4 : 0.6));
   let r = 1, g = 1, b = 1;
   if (en.burnT > 0) { r *= 1.5; g *= 0.75; b *= 0.5; }
+  if (en.rage) { r *= 1.3; if (en.roarT > 0) r *= 1 + 0.25 * Math.sin(state.t * 20); }
   if (en.slow > 0 && !def.noslow) { r *= 0.6; g *= 0.85; b *= 1.6; }
   if (en.stun > 0 && Math.sin(state.t * 30) > 0) { r *= 1.6; g *= 1.6; b *= 0.8; }
   if (en.hurtT > 0) { r = g = b = 3.5; }
@@ -1619,27 +1770,46 @@ function updateEnemy(en, dt) {
 
 // ---- The hero: the weather mage --------------------------------------------------------------
 const HERO_H = 2.5;
-const heroMult = () => (1 + tune.hero_level_mult * (state.hero.lv - 1)) * (1 + 0.15 * upgLv('staff'));
+const heroMult = () => (1 + tune.hero_level_mult * (state.hero.lv - 1)) * (1 + tune.upg_staff * upgEff('staff'));
+// skill tiers: hero levels unlock 낙뢰 II/III and 태풍의 눈 II/III (levels from tune)
+const TIER_NAME = { Q: ['낙뢰', '낙뢰 II · 연쇄 번개', '낙뢰 III · 천둥 낙인'], E: ['태풍의 눈', '태풍의 눈 II · 거대한 눈', '태풍의 눈 III · 폭풍 폭발'] };
+const tierLevels = k => k === 'Q' ? [tune.hero_q2_level, tune.hero_q3_level] : [tune.hero_e2_level, tune.hero_e3_level];
+function heroTier(k, lv = state.hero ? state.hero.lv : 1) { const [a, b] = tierLevels(k); return 1 + (lv >= a ? 1 : 0) + (lv >= b ? 1 : 0); }
+const eyeRadius = () => tune.eye_radius * (heroTier('E') >= 2 ? 1 + tune.eye_up_radius : 1);
 // the scene objects stay off the state's own keys, so a look at the state sees only the game
 function hideViews(o, keys) { for (const k of keys) Object.defineProperty(o, k, { value: o[k], enumerable: false, writable: true, configurable: true }); }
+const heroDiffMult = () => state && state.diff === 0 ? tune.diff_easy_hero : 1; // 쉬움: a sturdier weather mage
 function makeHero() {
   const lvInfo = heroLevelFromXp(save.heroXp);
   const end = PATHS[0];
   const h = { x: end.x[end.n - 1] - 4, z: end.z[end.n - 1] + 1.5, tx: null, tz: null, lv: lvInfo.lv, dead: false, respawnT: 0, atkT: 0, holds: 0, face: 1, cast: 0, quietT: 0, phase: 0, moveFx: 0 };
-  h.max = tune.hero_hp * (1 + tune.hero_level_mult * (h.lv - 1)) * (1 + 0.15 * upgLv('staff')); h.hp = h.max;
+  h.max = tune.hero_hp * (1 + tune.hero_level_mult * (h.lv - 1)) * (1 + tune.upg_staff * upgEff('staff')) * heroDiffMult(); h.hp = h.max;
   Object.assign(h, makeSprite('hero', HERO_H));
   h.circle = flatMesh(runeMaterial([0.45, 0.8, 1.0], [0.9, 0.95, 1.0], 0.7), 1.9, 0.05, 2); world.add(h.circle);
   h.marker = flatMesh(ringMaterial([0.5, 0.9, 1], 0.8, 0.18), 1.2, 0.06, 3); h.marker.visible = false; world.add(h.marker);
-  hideViews(h, ['s', 'sh', 'mat', 'circle', 'marker']);
+  h.aim = flatMesh(ringMaterial([0.8, 0.7, 1], 0.8, 0.14), 2, 0.07, 3); h.aim.visible = false; world.add(h.aim); // skill aim ring at the cursor
+  hideViews(h, ['s', 'sh', 'mat', 'circle', 'marker', 'aim']);
   return h;
 }
-function heroHurt(amt) { const h = state.hero; if (h.dead) return; h.hp -= amt; h.quietT = 0; h.hurtT = 0.06; if (h.hp <= 0) { h.dead = true; h.respawnT = tune.hero_respawn; h.holds = 0; sfx('hurt'); burst(h.x, 1, h.z, [0.5, 0.8, 1], 24, 4, 0.3, 0.8, 2); events.push({ t: state.t, what: 'hero-down' }); for (const en of state.enemies) if (en.holdBy === h) en.holdBy = null; } }
+function heroHurt(amt) { const h = state.hero; if (h.dead) return; h.hp -= amt; h.quietT = 0; h.hurtT = 0.06; if (h.hp <= 0) { h.hp = 0; h.dead = true; h.respawnT = tune.hero_respawn; h.holds = 0; if (state.stats) state.stats.downs++; sfx('hurt'); burst(h.x, 1, h.z, [0.5, 0.8, 1], 24, 4, 0.3, 0.8, 2); events.push({ t: state.t, what: 'hero-down' }); banner('기상술사가 쓰러졌다!', '#ff9a8a', 1.8); for (const en of state.enemies) if (en.holdBy === h) en.holdBy = null; } }
 function heroXp(n) {
   const before = heroLevelFromXp(save.heroXp).lv; save.heroXp += n; const after = heroLevelFromXp(save.heroXp).lv;
-  if (after > before && state.hero) { const h = state.hero; h.lv = after; const nm = tune.hero_hp * (1 + tune.hero_level_mult * (after - 1)) * (1 + 0.15 * upgLv('staff')); h.hp += nm - h.max; h.max = nm; sfx('level'); addPop(h.x, 2.6, h.z, '레벨 업! Lv' + after, '#9fe8ff', 22); burst(h.x, 1, h.z, [0.5, 0.9, 1], 30, 4, 0.25, 1, -1); }
+  if (after > before && state.hero) { const h = state.hero; h.lv = after; const nm = tune.hero_hp * (1 + tune.hero_level_mult * (after - 1)) * (1 + tune.upg_staff * upgEff('staff')) * heroDiffMult(); if (!h.dead) h.hp += nm - h.max; h.max = nm; sfx('level'); addPop(h.x, 2.6, h.z, '레벨 업! Lv' + after, '#9fe8ff', 22); burst(h.x, 1, h.z, [0.5, 0.9, 1], 30, 4, 0.25, 1, -1);
+    for (const k of ['Q', 'E']) tierLevels(k).forEach((L, t) => { if (L > before && L <= after) state.bannerNext = { s: '스킬 강화! ' + TIER_NAME[k][t + 1], color: '#9fe8ff', t: 2.6, max: 2.6 }; if (!state.banner) { state.banner = state.bannerNext; state.bannerNext = null; } }); }
+}
+// skill aim ring: shows the real reach of Q / E on the ground while aiming or hovering a skill button
+function updateAimRing() {
+  const h = state.hero, k = state.aim || (inCircle(...HUD.q) ? 'Q' : inCircle(...HUD.e) ? 'E' : null);
+  const g = k && !h.dead ? screenToGround(mouse.x, mouse.y) : null;
+  if (!g) { h.aim.visible = false; return; }
+  const R = k === 'Q' ? tune.strike_radius : eyeRadius(), u = h.aim.material.uniforms;
+  h.aim.visible = true; h.aim.position.set(g.x, 0.07, g.z); h.aim.scale.set(2 * R, 1, 2 * R);
+  if (k === 'Q') u.uColor.value.setRGB(0.8, 0.7, 1); else u.uColor.value.setRGB(0.55, 0.85, 1);
+  u.uAlpha.value = 0.65 + 0.3 * Math.sin(state.t * 6);
 }
 function updateHero(dt) {
   const h = state.hero;
+  updateAimRing();
   if (h.dead) { h.respawnT -= dt; h.s.visible = false; h.circle.visible = false; h.sh.visible = false; if (h.respawnT <= 0) { const end = PATHS[0]; h.dead = false; h.hp = h.max; h.x = end.x[end.n - 1] - 3; h.z = end.z[end.n - 1] + 1; h.tx = null; h.s.visible = true; h.circle.visible = true; h.sh.visible = true; burst(h.x, 1, h.z, [0.5, 0.9, 1], 30, 3, 0.25, 0.8, -2); } return; }
   // move: WASD steers, right-click sets a destination
   let mx = (down.has('KeyD') ? 1 : 0) - (down.has('KeyA') ? 1 : 0), mz = (down.has('KeyS') ? 1 : 0) - (down.has('KeyW') ? 1 : 0);
@@ -1694,7 +1864,12 @@ function castStrike(x, z) {
       if (tt < 0.28) { ring.material.uniforms.uAlpha.value = 0.6 + 0.6 * Math.sin(tt * 45); ring.material.uniforms.uFill.value = tt; return true; }
       if (!hitDone) { hitDone = true;
         for (let i = 0; i < 4; i++) { const a = i * 2.1, rr = i ? R * 0.5 : 0; bolts.add(x + Math.cos(a) * rr + (vrng() - 0.5) * 3, 22, z + Math.sin(a) * rr - 4, x + Math.cos(a) * rr, 0, z + Math.sin(a) * rr, i ? BOLT_COL : BOLT_WHITE, 0.55, i ? 0.16 : 0.3, 0.09); }
-        for (const en of enemiesNear(x, z, R)) { hurt(en, tune.strike_damage * heroMult(), ['lightning'], null); stun(en, tune.strike_stun); }
+        const tier = heroTier('Q'), stunT = tune.strike_stun + (tier >= 3 ? tune.strike_up_stun : 0), hitList = enemiesNear(x, z, R);
+        for (const en of hitList) { hurt(en, tune.strike_damage * heroMult(), ['lightning'], null); stun(en, stunT); }
+        if (tier >= 2) { // 낙뢰 II: the bolt jumps to the nearest monsters it missed
+          const more = enemiesNear(x, z, tune.strike_chain_range).filter(en => !hitList.includes(en) && !en.dead).sort((a, b) => Math.hypot(a.x - x, a.z - z) - Math.hypot(b.x - x, b.z - z)).slice(0, tune.strike_chain_count);
+          for (const en of more) { bolts.add(x, 1.2, z, en.x, en.y + en.h * 0.5, en.z, BOLT_COL, 0.4, 0.1, 0.06); hurt(en, tune.strike_damage * heroMult() * tune.strike_chain_mult, ['lightning'], null); stun(en, stunT * 0.5); }
+        }
         sfx('bolt'); flash(x, 3, z, 0xc8b8ff, 120, 0.6, 16); shockRing(x, z, [0.8, 0.7, 1], R * 3, 0.6); shockRing(x, z, [1, 1, 1], R * 1.6, 0.3); scorch(x, z, R * 2, [0.03, 0.02, 0.06], 5);
         burst(x, 0.3, z, [0.7, 0.6, 1], 40, 9, 0.3, 0.8, 8); state.shake = Math.max(state.shake, 0.45); state.whiteout = 0.25; events.push({ t: state.t, what: 'strike' }); }
       ring.material.uniforms.uAlpha.value = Math.max(0, 1 - (tt - 0.28) * 3);
@@ -1706,14 +1881,21 @@ function castStrike(x, z) {
 // E: the eye of the storm, a great blue tornado that holds and grinds everything near it
 function castEye(x, z) {
   const tw = makeTwister('eye', false, 4); tw.group.position.set(x, 0, z); tw.group.scale.setScalar(0.85);
-  const E = { x, z, r: tune.eye_radius, life: tune.eye_time, dOn: PATHS.map(p => { const n = nearestOnPath(p, x, z); return n.dist < tune.eye_radius ? n.d : null; }) };
+  const tier = heroTier('E'), R = eyeRadius(); // 태풍의 눈 II: bigger and longer
+  if (tier >= 2) tw.group.scale.setScalar(0.85 * (1 + tune.eye_up_radius));
+  const E = { x, z, r: R, life: tune.eye_time + (tier >= 2 ? tune.eye_up_time : 0), dOn: PATHS.map(p => { const n = nearestOnPath(p, x, z); return n.dist < R ? n.d : null; }) };
   state.eye = E; sfx('eye'); events.push({ t: state.t, what: 'eye' });
   let tt = 0;
   addEffect({
     update(dt) {
       tt += dt; E.life -= dt; const fade = E.life < 0.5 ? 1 - E.life / 0.5 : tt < 0.3 ? 1 - tt / 0.3 : 0;
       tw.update(state.t, fade); twisterSparks(x, z, 'eye', 1.1, dt, 50);
-      if (E.life <= 0) { if (state.eye === E) state.eye = null; return false; } return true;
+      if (E.life <= 0) {
+        if (tier >= 3) { // 태풍의 눈 III: the eye bursts as it ends
+          for (const en of enemiesNear(x, z, R)) hurt(en, tune.eye_burst_damage * heroMult(), ['wind'], null);
+          shockRing(x, z, [0.55, 0.85, 1], R * 2.6, 0.6); shockRing(x, z, [1, 1, 1], R * 1.4, 0.3); sfx('bolt'); state.shake = Math.max(state.shake, 0.35); events.push({ t: state.t, what: 'eye-burst' });
+        }
+        if (state.eye === E) state.eye = null; return false; } return true;
     },
     dispose() { tw.dispose(); if (state.eye === E) state.eye = null; },
   });
@@ -1721,9 +1903,11 @@ function castEye(x, z) {
 
 // ---- Waves ------------------------------------------------------------------------------------
 function stageCfg() { return state.cfg || CONFIG.stages[state.stage]; }
-// endless storm: generated waves on the gate map, harder every wave
+// sawtooth pacing tag of wave i (0-based): 'rest' (breather), 'rush' (big raid), 'teach' (new monster alone) or undefined
+function waveTag(i) { return (stageCfg().tags || {})[i]; }
+// endless storm: generated waves on the gate map, harder every wave; boss waves are raids, every 5th other wave a breather
 function endlessCfg() {
-  const out = [];
+  const out = [], tags = {};
   for (let w = 1; w <= tune.endless_waves; w++) {
     const g = [['wolf', 6 + w, Math.max(0.35, 0.9 - w * 0.012), 0]];
     if (w >= 2) g.push(['salamander', 2 + Math.floor(w / 2), 1.2, 3]);
@@ -1731,34 +1915,73 @@ function endlessCfg() {
     if (w >= 4) g.push(['bat', 3 + Math.floor(w / 2), 0.9, 4]);
     if (w >= 5) g.push(['shaman', 1 + Math.floor(w / 6), 3, 8]);
     if (w >= 6) g.push(['golem', Math.floor(w / 4), 4, 10]);
-    if (w % 10 === 0) g.push(['boss', Math.floor(w / 10), 6, 12]);
+    if (w % 10 === 0) { g.push(['boss', Math.floor(w / 10), 6, 12]); tags[w - 1] = 'rush'; out.push(g); continue; }
+    if (w % 5 === 0) { tags[w - 1] = 'rest'; out.push(g.map(([k, c, gap, st]) => [k, Math.round(c * 0.5), gap, st]).filter(x => x[1] > 0)); continue; }
     out.push(g);
   }
-  return { name: '무한의 폭풍', sub: '끝없이 몰려오는 폭풍', theme: 'gate', gold: tune.endless_gold, hp: tune.endless_hp, waves: out };
+  return { name: '무한의 폭풍', sub: '끝없이 몰려오는 폭풍', theme: 'gate', gold: tune.endless_gold, hp: tune.endless_hp, waves: out, tags };
 }
 function startWave() {
   const st = stageCfg(); if (state.wave >= st.waves.length) return;
   const groups = st.waves[state.wave];
   for (const [kind, count, gap, start, path] of groups) for (let i = 0; i < count; i++) state.spawns.push({ at: state.t + start + i * gap, kind, path: path != null ? path : (PATHS.length > 1 ? i % 2 : 0) });
   state.spawns.sort((a, b) => a.at - b.at);
-  state.wave++; state.nextT = null;
-  const bonus = tune.wave_bonus + 2 * state.wave; state.gold += bonus;
-  banner(`웨이브 ${state.wave} / ${st.waves.length}`, '#ffe9b0', 2); sfx('wave');
+  const tag = waveTag(state.wave);
+  state.wave++; state.nextT = null; state.waveSize = state.spawns.filter(s => !s.wave).length; for (const s of state.spawns) s.wave = s.wave || state.wave;
+  let bonus = tune.wave_bonus + 2 * state.wave; if (tag === 'rush') bonus = Math.round(bonus * tune.rush_bonus);
+  state.gold += bonus;
+  if (tag === 'rush') banner(`대규모 습격! 웨이브 ${state.wave} / ${st.waves.length}`, '#ff8a7a', 2.4);
+  else if (tag === 'rest') banner(`숨 고르기 · 웨이브 ${state.wave} / ${st.waves.length}`, '#a8f0c0', 2);
+  else banner(`웨이브 ${state.wave} / ${st.waves.length}`, '#ffe9b0', 2);
+  sfx('wave');
   events.push({ t: state.t, what: 'wave', n: state.wave });
+}
+// early-call gold: time left x early_bonus, scaled by how much of the current wave is already beaten, capped at
+// early_bonus_max. Calling while the whole wave is still walking pays almost nothing
+function earlyBonus() {
+  if (state.nextT == null) return 0;
+  const alive = state.enemies.filter(e => e.wave === state.wave && !e.dead && !e.leaked).length, clear = 1 - alive / Math.max(1, state.waveSize || 1);
+  return Math.min(tune.early_bonus_max, Math.round(state.nextT * tune.early_bonus * Math.max(0, clear)));
 }
 function callWave() {
   if (state.wave >= stageCfg().waves.length) return;
-  if (state.wave > 0 && (state.nextT != null)) { const bonus = Math.round(state.nextT * tune.early_bonus); if (bonus > 0) { state.gold += bonus; const s = spawnScreen(0); popScreen(s.x, s.y - 40, '조기 호출 +' + bonus, '#ffd75a', 20); sfx('coin'); } }
+  if (state.wave > 0 && (state.nextT != null)) { const bonus = earlyBonus(); if (state.nextT > 1) state.stats.early++; if (bonus > 0) { state.gold += bonus; const s = spawnScreen(0); popScreen(s.x, s.y - 40, '조기 호출 +' + bonus, '#ffd75a', 20); coinFlyScreen(s.x, s.y - 40, bonus); sfx('coin'); } }
   if (state.wave > 0 && (state.nextT == null)) return; // still spawning
   startWave(); hintDone('call');
 }
-function waveComposition(i) { const w = stageCfg().waves[i]; if (!w) return []; const m = {}; for (const [k, c] of w) m[k] = (m[k] || 0) + c; return Object.entries(m); }
+/** Monsters in wave i as [kind, count]; with pi, only those on path pi (the same path rule as startWave). */
+function waveComposition(i, pi = null) {
+  const w = stageCfg().waves[i]; if (!w) return []; const m = {};
+  for (const [k, c, , , path] of w) for (let j = 0; j < c; j++) { const p = path != null ? path : (PATHS.length > 1 ? j % 2 : 0); if (pi == null || p === pi) m[k] = (m[k] || 0) + 1; }
+  return Object.entries(m);
+}
 function spawnScreen(pi) { const p = PATHS[pi]; const q = pathAt(p, (p.portalD || 0) + 1.5); const s = toScreen(q.x, 1.2, q.z); return { x: Math.max(70, Math.min(W - 70, s.x)), y: Math.max(130, Math.min(H - 90, s.y)) }; }
 
 // ---- Popups and banners ---------------------------------------------------------------------
 function addPop(x, y, z, s, color, size = 18, life = 1.0) { if (state.pops.length < 70) state.pops.push({ x, y, z, s, color, size, t: life, max: life }); }
 function popScreen(sx, sy, s, color, size = 18, life = 1.2) { state.pops.push({ sx, sy, s, color, size, t: life, max: life }); }
 function banner(s, color, t = 2.2) { state.banner = { s, color, t, max: t }; }
+// ---- Gold juice: coins fly to the gold counter, which counts up and pops. View only (vrng), never in state;
+// state.gold changes at once, so shops and checks never wait on the animation.
+const COIN_HUD = { x: 124, y: 35 }; // the gold icon in the top-left panel (drawHUD)
+const hudFx = { goldShown: 0, bump: 0, coins: [] };
+function coinFlyScreen(sx, sy, amount) {
+  const n = Math.min(tune.coin_fly_max, Math.max(1, Math.ceil(amount / 5)));
+  for (let i = 0; i < n && hudFx.coins.length < 24; i++) hudFx.coins.push({ sx, sy, t: 0, delay: i * 0.04, ox: (vrng() - 0.5) * 40 });
+}
+function coinFly(x, y, z, amount) { const s = toScreen(x, y, z); if (s.on) coinFlyScreen(s.x, s.y, amount); }
+function coinPos(c) { const k = c.t * c.t, u = 1 - k; // eased quadratic bezier: start, a lift above it, the counter
+  const cx = c.sx + c.ox, cy = c.sy - 80;
+  return { x: u * u * c.sx + 2 * u * k * cx + k * k * COIN_HUD.x, y: u * u * c.sy + 2 * u * k * cy + k * k * COIN_HUD.y }; }
+function updateHudFx(dt) { // real time, once per frame step (not per x2 sub-step)
+  for (let i = hudFx.coins.length - 1; i >= 0; i--) { const c = hudFx.coins[i];
+    if (c.delay > 0) { c.delay -= dt; continue; }
+    c.t += dt / tune.coin_fly_time; if (c.t >= 1) { hudFx.coins.splice(i, 1); hudFx.bump = 1; sfx('coin'); } }
+  if (state.gold < hudFx.goldShown) hudFx.goldShown = state.gold; // spending shows at once
+  else hudFx.goldShown += (state.gold - hudFx.goldShown) * Math.min(1, dt * tune.gold_count_speed);
+  if (state.gold - hudFx.goldShown < 0.5) hudFx.goldShown = state.gold;
+  hudFx.bump = Math.max(0, hudFx.bump - dt * 4);
+}
 const HINTS = [
   ['build', '빛나는 빈 마법진을 눌러 원소를 골라 세우세요'],
   ['call', '왼쪽 위 길 입구의 깃발을 누르거나 Space로 전투 시작!'],
@@ -1766,18 +1989,50 @@ const HINTS = [
   ['upgrade', '세운 마법진을 눌러 2단계로 강화하세요'],
   ['fuse', '2단계 마법진에 다른 원소를 더하면 융합 마법이 됩니다!'],
 ];
-function hintDone(id) { if (!state.hints) return; state.hintsDone[id] = true; }
-function currentHint() {
-  if (state.stage !== 0 || !state.hints) return null;
+// tutorial (field, first time only): skipped once the first fusion is made, so replays do not repeat it
+function tutorialOn() { return state.hints && state.stage === 0 && state.mode === 'normal' && !save.tips.fuse; }
+function hintDone(id) {
+  if (!state.hints) return; state.hintsDone[id] = true;
+  if (!save.tips[id] && !params.get('demo')) { save.tips[id] = 1; writeSave(); } // seen once: never again
+}
+const fuseReady = () => state.towers.some(t => !t.fusion && t.lv === 2);
+function basicHint() {
+  const tut = tutorialOn();
   for (const [id, s] of HINTS) {
-    if (state.hintsDone[id]) continue;
+    if (state.hintsDone[id] || save.tips[id]) continue;
+    if (id === 'fuse') return save.codex.length === 0 && fuseReady() ? { id, s } : null; // any region until the first fusion
+    if (!tut) continue;
     if (id === 'hero' && state.wave < 2) return null;
     if (id === 'upgrade' && !(state.towers.length && state.gold >= tune.lv2_cost)) return null;
-    if (id === 'fuse' && !state.towers.some(t => !t.fusion && t.lv === 2)) return null;
     return { id, s };
   }
   return null;
 }
+function currentHint() { if (!state.hints) return null; return state.tip || basicHint(); }
+// one-time situation tips on every region: the first that comes true shows for tune.tip_time s, then never again.
+// urgent ones may cut in over a tutorial line; the rest wait for it
+const CONTEXT_TIPS = [
+  { id: 'lowlife', urgent: true, on: () => state.mode !== 'hero' && state.lives > 0 && state.lives <= tune.tip_low_lives, s: () => '하트가 위험해요! 오른쪽 클릭으로 기상술사를 길 위에 세워 막으세요' },
+  { id: 'boss', urgent: true, on: () => state.enemies.some(e => e.boss && !e.dead), s: () => `마왕은 근처 마법진을 봉인해요 — 보라색 원이 뜨면 대비하고, 봉인은 ${tune.seal_clicks}번 눌러 풀어요` },
+  { id: 'flyer', on: () => state.enemies.some(e => e.kind === 'bat' && !e.dead && !e.leaked) && !state.towers.some(t => t.els.includes('wind') || t.els.includes('lightning')), s: () => '박쥐는 바닥 마법을 피해요 — 하늘을 맞히는 마법진(바람·번개·불)을 세우세요' },
+  { id: 'twopaths', on: () => PATHS.length > 1 && state.wave === 0, s: () => '길이 두 갈래! 깃발도 두 개 — 양쪽 길을 모두 지키세요' },
+  { id: 'gold', on: () => state.towers.length > 0 && state.gold >= tune.tip_gold_idle && (state.spawns.length > 0 || state.enemies.some(e => !e.dead && !e.leaked)), s: () => '금화가 쌓였어요 — 마법진을 눌러 강화하세요' },
+  { id: 'speed', on: () => state.wave >= 3 && state.speed === 1 && state.stage <= 1, s: () => 'F 또는 오른쪽 위 버튼으로 2배속' },
+  { id: 'prio', on: () => state.towers.some(t => PRIO_KINDS[towerKind(t)] && (t.lv === 3 || t.fusion)), s: () => '마법진을 누르고 T로 공격 순서(앞·강함·가까이·뒤)를 바꿀 수 있어요' },
+];
+function updateTips(dt) {
+  if (!state.hints) return;
+  if (state.tip) { state.tip.t -= dt / state.speed; if (state.tip.t <= 0) state.tip = null; return; } // real time, not game speed
+  const busy = !!basicHint();
+  for (const c of CONTEXT_TIPS) {
+    if (save.tips[c.id] || state.hintsDone[c.id] || (busy && !c.urgent) || !c.on()) continue;
+    state.tip = { id: c.id, s: c.s(), t: tune.tip_time }; hintDone(c.id); events.push({ t: state.t, what: 'tip', id: c.id });
+    break;
+  }
+}
+// the first-build spotlight: how much road each empty circle covers (path samples 1 unit apart within a fire circle's reach)
+function spotCover(s) { let n = 0; const r = CONFIG.towers.fire.r; for (const p of PATHS) for (let d = 0; d <= p.len; d += 1) { const q = pathAt(p, d); if (Math.hypot(q.x - s.x, q.z - s.z) <= r) n++; } return n; }
+const buildHintOn = () => tutorialOn() && !state.hintsDone.build && !save.tips.build;
 
 // ---- Stage start, build, upgrade, fuse, sell --------------------------------------------------
 let PERSIST = null;
@@ -1792,22 +2047,27 @@ function startStage(i, mode = 'normal') {
   clearStage();
   seed = Number(params.get('seed')) || CONFIG.seed;
   const st = mode === 'endless' ? endlessCfg() : CONFIG.stages[i];
-  state = { stage: i, mode, cfg: mode === 'endless' ? st : null, introQ: [], inspect: null, t: 0, gold: st.gold + 40 * upgLv('purse'), lives: mode === 'hero' ? tune.heroic_lives : tune.lives, wave: 0, spawns: [], nextT: null, enemies: [], towers: [], effects: [], pops: [], sel: null, menuT: 0, speed: 1,
-    shake: 0, whiteout: 0, leakFlash: 0, banner: null, hints: i === 0, hintsDone: {}, stats: { kills: 0, leaks: 0, built: 0, fusions: [] }, cdQ: 0, cdE: 0, eye: null, ended: false, endT: 0, newCodex: null, gained: '', vt: 0 };
+  state = { stage: i, mode, cfg: mode === 'endless' ? st : null, introQ: [], inspect: null, t: 0, gold: st.gold + Math.round(tune.upg_purse * upgEff('purse', mode)), lives: mode === 'hero' ? tune.heroic_lives : tune.lives, wave: 0, spawns: [], nextT: null, enemies: [], towers: [], effects: [], pops: [], sel: null, menuT: 0, speed: 1,
+    shake: 0, whiteout: 0, leakFlash: 0, heartBump: 0, banner: null, bannerNext: null, hints: true, hintsDone: {}, tip: null, diff: mode === 'normal' ? save.diff : 1, stats: { kills: 0, leaks: 0, leakBy: {}, built: 0, fusions: [], early: 0, downs: 0, peak: 0, els: [] }, cdQ: 0, cdE: 0, readyFx: { Q: 0, E: 0 }, eye: null, ended: false, endT: 0, newCodex: null, gained: '', vt: 0, stopT: 0, slowT: 0, slowFocus: null };
   buildMap(st.theme);
   state.spots = SPOTS.map(s => ({ x: s.x, z: s.z, tower: null }));
+  state.spots.forEach(s => { s.cover = spotCover(s); }); [...state.spots].sort((a, b) => b.cover - a.cover).forEach((s, k) => { s.coverRank = k; }); // map data only, no rng
   state.spots.forEach(buildSpotModel);
   state.hero = makeHero();
-  const w = Number(params.get('wave')); if (w > 1 && params.get('stage') != null) { state.wave = Math.min(st.waves.length - 1, w - 1); state.nextT = 5; state.gold += 3000; }
+  const w = Number(params.get('wave')); if (w > 1 && params.get('stage') != null) { state.wave = Math.min(st.waves.length - 1, w - 1); state.nextT = 5; state.gapNow = 5; state.gold += 3000; }
   if (params.get('gold')) state.gold = Number(params.get('gold'));
+  hudFx.goldShown = state.gold; hudFx.bump = 0; hudFx.coins = []; // the counter starts where the purse is
   banner(mode === 'hero' ? '영웅 도전 — 하트 ' + tune.heroic_lives + '개, 더 강한 적' : st.name + ' — ' + st.sub, mode === 'hero' ? '#ffd84a' : '#fff2cc', 2.6);
+  if (mode !== 'endless') { const left = stageFeats(i).filter((k, j) => !save.feats[i][j]); if (left.length) state.bannerNext = { s: '과제: ' + FEAT[left[0]].ko(), color: '#ffd84a', t: 2.6, max: 2.6 }; }
   events.push({ t: 0, what: 'stage', n: i });
 }
+// feat stats: the most circles standing at once, and every element used
+function noteTowers(t) { const s = state.stats; s.peak = Math.max(s.peak, state.towers.length); for (const e of t.els) if (!s.els.includes(e)) s.els.push(e); }
 function buildTower(spot, el) {
   const c = costBuild(); if (state.gold < c) { sfx('deny'); return false; }
   state.gold -= c;
-  const t = { spot, x: spot.x, z: spot.z, els: [el], lv: 1, fusion: false, key: null, spent: c, cd: 0.3, silenced: 0, dealt: 0, held: 0, prio: 0 };
-  spot.tower = t; spot.group.visible = false; state.towers.push(t); state.stats.built++;
+  const t = { spot, x: spot.x, z: spot.z, els: [el], lv: 1, fusion: false, key: null, spent: c, cd: 0.3, silenced: 0, sealWarn: 0, sealHits: 0, dealt: 0, kills: 0, held: 0, prio: 0 };
+  spot.tower = t; spot.group.visible = false; state.towers.push(t); state.stats.built++; noteTowers(t);
   buildTowerModel(t); initTowerPersistents(t);
   sfx('build'); elBurst(t.x, 1, t.z, el, 24, 4, 0.3, 0.8, 3); shockRing(t.x, t.z, elMix(el, 0.7), 3.2, 0.5);
   hintDone('build'); events.push({ t: state.t, what: 'build', el });
@@ -1831,8 +2091,9 @@ function fuseTower(t, el) {
   sfx('fusion'); flash(t.x, 2, t.z, 0xffffff, 60, 0.6, 10);
   for (const e of t.els) elBurst(t.x, 1.5, t.z, e, 30, 6, 0.35, 1, 1);
   shockRing(t.x, t.z, elMix(t.els[0], 0.7), 5, 0.7); shockRing(t.x, t.z, elMix(t.els[1], 0.7), 3.5, 0.5);
-  hintDone('fuse'); state.stats.fusions.push(t.key);
-  if (!save.codex.includes(t.key)) { save.codex.push(t.key); writeSave(); state.newCodex = { key: t.key, t: 3.2 }; }
+  hintDone('fuse'); state.stats.fusions.push(t.key); noteTowers(t);
+  if (!save.codex.includes(t.key)) { save.codex.push(t.key); writeSave(); state.newCodex = { key: t.key, t: 3.2 };
+    if (save.codex.length % tune.codex_star_every === 0) { popScreen(W / 2, 190, '도감 보상! 별 +1', '#ffd84a', 26, 2.4); sfx('star', 8); } }
   banner('융합! ' + CONFIG.fusions[t.key].name, '#ffffff', 2.4);
   events.push({ t: state.t, what: 'fusion', key: t.key });
   return true;
@@ -1841,20 +2102,31 @@ function sellTower(t) {
   const v = sellValue(t); state.gold += v; disposeTowerPersistents(t); world.remove(t.group);
   state.towers.splice(state.towers.indexOf(t), 1); t.spot.tower = null; t.spot.group.visible = true;
   for (const en of state.enemies) if (t.barrier && en.holdBy === t.barrier) en.holdBy = null;
-  sfx('sell'); addPop(t.x, 2, t.z, '+' + v, '#ffd75a', 20); burst(t.x, 1, t.z, [1, 0.85, 0.4], 16, 3, 0.25, 0.7, 4);
+  sfx('sell'); addPop(t.x, 2, t.z, '+' + v, '#ffd75a', 20); coinFly(t.x, 1.2, t.z, v); burst(t.x, 1, t.z, [1, 0.85, 0.4], 16, 3, 0.25, 0.7, 4);
   events.push({ t: state.t, what: 'sell', gold: v });
 }
 
+// game-speed factor for the final blow: 0 during the hit-stop, then slow motion easing back to 1
+function finaleK() {
+  if (state.stopT > 0) return 0;
+  if (!(state.slowT > 0)) return 1;
+  const p = Math.min(1, state.slowT / Math.max(0.01, tune.finale_slow_time)), s = tune.finale_slow_scale;
+  return s + (1 - s) * (1 - p) ** 2;
+}
 // ---- One step of play ------------------------------------------------------------------------
 function updatePlay(dt) {
   state.t += dt;
   // waves
-  while (state.spawns.length && state.spawns[0].at <= state.t) { const s = state.spawns.shift(); spawnEnemy(s.kind, s.path); }
+  while (state.spawns.length && state.spawns[0].at <= state.t) { const s = state.spawns.shift(); spawnEnemy(s.kind, s.path).wave = s.wave; }
   const st = stageCfg();
-  if (state.wave > 0 && !state.spawns.length && state.wave < st.waves.length && (state.nextT == null)) state.nextT = tune.wave_gap;
+  if (state.wave > 0 && !state.spawns.length && state.wave < st.waves.length && (state.nextT == null)) { state.nextT = waveTag(state.wave - 1) === 'rest' ? tune.rest_gap : tune.wave_gap; state.gapNow = state.nextT; }
   if ((state.nextT != null)) { state.nextT -= dt; if (state.nextT <= 0) startWave(); }
   // skills cool down
+  const pq = state.cdQ, pe = state.cdE;
   state.cdQ = Math.max(0, state.cdQ - dt); state.cdE = Math.max(0, state.cdE - dt);
+  for (const [k, was, now] of [['Q', pq, state.cdQ], ['E', pe, state.cdE]]) if (was > 0 && now <= 0) { // the skill is back: pulse, chime, a word at the button
+    state.readyFx[k] = tune.skill_ready_flash; sfx('ready'); const [bx, by] = HUD[k.toLowerCase()]; popScreen(bx, by - 66, k === 'Q' ? '낙뢰 준비!' : '태풍의 눈 준비!', k === 'Q' ? '#e0c8ff' : '#9fdcff', 15, 1.2); }
+  for (const k of ['Q', 'E']) state.readyFx[k] = Math.max(0, state.readyFx[k] - dt / state.speed); // real time, not game speed
   // towers, then the world effects, then monsters and the hero
   for (const t of state.towers) updateTower(t, dt);
   for (let i = state.effects.length - 1; i >= 0; i--) { const e = state.effects[i]; if (!e.update(dt)) { e.dispose(); state.effects.splice(i, 1); } }
@@ -1862,17 +2134,21 @@ function updatePlay(dt) {
   updateHero(dt);
   fx.update(dt); bolts.update(dt); updateLights(dt);
   for (let i = state.pops.length - 1; i >= 0; i--) { const p = state.pops[i]; p.t -= dt; if (p.t <= 0) state.pops.splice(i, 1); }
-  if (state.banner) { state.banner.t -= dt; if (state.banner.t <= 0) state.banner = null; }
+  if (state.banner) { state.banner.t -= dt; if (state.banner.t <= 0) { state.banner = state.bannerNext; state.bannerNext = null; } }
   if (state.newCodex) { state.newCodex.t -= dt; if (state.newCodex.t <= 0) state.newCodex = null; }
-  state.shake = Math.max(0, state.shake - dt * 1.5); state.whiteout = Math.max(0, state.whiteout - dt); state.leakFlash = Math.max(0, state.leakFlash - dt);
+  updateTips(dt);
+  state.shake = Math.max(0, state.shake - dt * 1.5); state.whiteout = Math.max(0, state.whiteout - dt); state.leakFlash = Math.max(0, state.leakFlash - dt); state.heartBump = Math.max(0, (state.heartBump || 0) - dt);
   // the end
-  if (!state.ended && state.lives <= 0) { state.ended = 'lose'; state.endT = 0; if (state.mode === 'endless') { state.newBest = state.wave > save.endless; save.endless = Math.max(save.endless, state.wave); writeSave(); } sfx('lose'); events.push({ t: state.t, what: 'lose' }); }
+  if (!state.ended && state.lives <= 0) { state.ended = 'lose'; state.endT = 0; if (state.mode === 'normal' && !params.get('demo')) { save.fails[state.stage] = (save.fails[state.stage] || 0) + 1; writeSave(); } if (state.mode === 'endless') { const b = starsTotal(); state.newBest = state.wave > save.endless; save.endless = Math.max(save.endless, state.wave); state.newStars = starsTotal() - b; writeSave(); } sfx('lose'); events.push({ t: state.t, what: 'lose' }); }
   if (!state.ended && state.wave >= st.waves.length && !state.spawns.length && !state.enemies.some(e => !e.dead && !e.leaked)) {
-    state.ended = 'win'; state.endT = 0; state.newStars = 0;
+    state.ended = 'win'; state.endT = 0; const starsBefore = starsTotal(); state.newFeats = [];
     if (state.mode === 'endless') { state.starsWon = 3; state.newBest = state.wave > save.endless; save.endless = Math.max(save.endless, state.wave); }
     else if (state.mode === 'hero') { state.starsWon = 3; state.newCrown = !save.crowns[state.stage]; save.crowns[state.stage] = 1; }
-    else { const L = tune.lives; state.starsWon = state.lives >= L * 0.9 ? 3 : state.lives >= L * 0.5 ? 2 : 1;
-      const prev = save.stars[state.stage]; save.stars[state.stage] = Math.max(prev, state.starsWon); state.newStars = Math.max(0, state.starsWon - prev); }
+    else { const L = tune.lives; state.starsWon = state.lives >= Math.ceil(L * tune.star3_frac) ? 3 : state.lives >= Math.ceil(L * tune.star2_frac) ? 2 : 1;
+      const prev = save.stars[state.stage]; save.stars[state.stage] = Math.max(prev, state.starsWon); save.fails[state.stage] = 0;
+      if (state.diff === 2) { state.newHard = !save.hard[state.stage]; save.hard[state.stage] = 1; } } // 어려움 medal: one more star for the region
+    if (state.mode !== 'endless') stageFeats(state.stage).forEach((k, j) => { if (!save.feats[state.stage][j] && FEAT[k].ok(state.stats)) { save.feats[state.stage][j] = 1; state.newFeats.push(k); events.push({ t: state.t, what: 'feat', k }); } });
+    state.newStars = starsTotal() - starsBefore;
     writeSave();
     sfx('win'); events.push({ t: state.t, what: 'win', stars: state.starsWon });
   }
@@ -1880,18 +2156,28 @@ function updatePlay(dt) {
 
 // ---- Drawing: the world ---------------------------------------------------------------------
 const rangeRing = flatMesh(ringMaterial([0.9, 0.95, 1], 0.97, 0.05), 1, 0.07, 3); rangeRing.material.uniforms.uFill.value = 0.12; rangeRing.visible = false; world.add(rangeRing);
+const rangeRing2 = flatMesh(ringMaterial([1, 0.85, 0.4], 0.97, 0.05), 1, 0.08, 3); rangeRing2.material.uniforms.uFill.value = 0.06; rangeRing2.visible = false; world.add(rangeRing2); // the next level's reach
 const hoverRing = flatMesh(runeMaterial([1, 0.95, 0.7], null, 1), 2.6, 0.22, 2); hoverRing.visible = false; world.add(hoverRing);
 function placeWorld() {
   const t = state.t;
   mapAnim.forEach(f => f(t));
-  for (const s of state.spots) if (!s.tower) { const u = s.rune.material.uniforms; u.uTime.value = t; const glow = state.hints && !state.hintsDone.build ? 0.6 + 0.4 * Math.sin(t * 5) : 0.3; u.uAlpha.value = state.sel && state.sel.spot === s ? 1.2 : glow; }
-  const sh = state.shake; camera.position.set(CAM_POS.x + (vrng() - 0.5) * sh * 0.8, CAM_POS.y + (vrng() - 0.5) * sh * 0.5, CAM_POS.z + (vrng() - 0.5) * sh * 0.6); camera.lookAt(CAM_LOOK);
+  for (const s of state.spots) if (!s.tower) { const u = s.rune.material.uniforms; u.uTime.value = t; const glow = buildHintOn() ? (s.coverRank < 3 ? 0.9 + 0.4 * Math.sin(t * 5) : 0.35) : 0.3; /* the first build: the three best spots pulse */ u.uAlpha.value = state.sel && state.sel.spot === s ? 1.2 : glow; }
+  // the final blow: the camera leans in toward the kill and back out over the slow motion
+  let cx = CAM_POS.x, cy = CAM_POS.y, cz = CAM_POS.z, lx = CAM_LOOK.x, lz = CAM_LOOK.z;
+  if (state.slowT > 0 && state.slowFocus) {
+    const f = state.slowFocus, zk = tune.finale_zoom * Math.sin(Math.PI * (1 - Math.min(1, state.slowT / Math.max(0.01, tune.finale_slow_time))));
+    cx += (f.x - cx) * zk; cy += (CAM_POS.y * 0.8 - cy) * zk; cz += (f.z + CAM_POS.z * 0.8 - cz) * zk; lx += (f.x - lx) * zk; lz += (f.z - lz) * zk;
+  }
+  const sh = state.shake; camera.position.set(cx + (vrng() - 0.5) * sh * 0.8, cy + (vrng() - 0.5) * sh * 0.5, cz + (vrng() - 0.5) * sh * 0.6); camera.lookAt(lx, CAM_LOOK.y, lz);
   // range preview for the selection or the hovered menu choice
-  rangeRing.visible = false; hoverRing.visible = false;
+  rangeRing.visible = false; hoverRing.visible = false; rangeRing2.visible = false;
   if (state.sel) {
     const s = state.sel.spot; let r = 0; const item = state.hoverItem;
     if (item && item.range) r = item.range; else if (s.tower) r = towerStats(s.tower).r;
-    if (r) { rangeRing.visible = true; rangeRing.position.set(s.x, 0.07, s.z); rangeRing.scale.set(r * 2, 1, r * 2); rangeRing.material.uniforms.uAlpha.value = 0.75; }
+    if (item && item.id === 'up' && item.range0) { // upgrade hover: the reach now (faint) and after (gold)
+      rangeRing.visible = true; rangeRing.position.set(s.x, 0.07, s.z); rangeRing.scale.set(item.range0 * 2, 1, item.range0 * 2); rangeRing.material.uniforms.uAlpha.value = 0.35;
+      rangeRing2.visible = true; rangeRing2.position.set(s.x, 0.08, s.z); rangeRing2.scale.set(r * 2, 1, r * 2); rangeRing2.material.uniforms.uAlpha.value = 0.8;
+    } else if (r) { rangeRing.visible = true; rangeRing.position.set(s.x, 0.07, s.z); rangeRing.scale.set(r * 2, 1, r * 2); rangeRing.material.uniforms.uAlpha.value = 0.75; }
   } else if (state.hoverSpot) { hoverRing.visible = true; hoverRing.position.set(state.hoverSpot.x, 0.22, state.hoverSpot.z); hoverRing.material.uniforms.uTime.value = t; }
   fx.draw(); bolts.draw();
 }
@@ -1935,13 +2221,16 @@ function drawIcon(kind, x, y, s, c) {
     case 'fast': for (const o of [-0.45, 0.35]) { ctx.beginPath(); ctx.moveTo(o - 0.4, -0.65); ctx.lineTo(o + 0.3, 0); ctx.lineTo(o - 0.4, 0.65); ctx.closePath(); ctx.fill(); } break;
     case 'play': ctx.moveTo(-0.45, -0.7); ctx.lineTo(0.65, 0); ctx.lineTo(-0.45, 0.7); ctx.closePath(); ctx.fill(); break;
     case 'up': ctx.moveTo(0, -0.85); ctx.lineTo(0.75, 0.05); ctx.lineTo(0.3, 0.05); ctx.lineTo(0.3, 0.8); ctx.lineTo(-0.3, 0.8); ctx.lineTo(-0.3, 0.05); ctx.lineTo(-0.75, 0.05); ctx.closePath(); ctx.fill(); break;
-    case 'sell': ctx.arc(0, 0.1, 0.7, 0, 7); ctx.fill(); ctx.fillStyle = 'rgba(80,50,0,0.8)'; ctx.font = `900 1.1px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText('₩', 0, 0.12); break;
+    case 'sell': ctx.arc(0, 0.1, 0.7, 0, 7); ctx.fill(); ctx.beginPath(); ctx.arc(0, 0.1, 0.42, 0, 7); ctx.lineWidth = 0.16; ctx.strokeStyle = 'rgba(80,50,0,0.75)'; ctx.stroke(); break;
     case 'lock': ctx.fillRect(-0.6, -0.1, 1.2, 0.95); ctx.lineWidth = 0.22; ctx.beginPath(); ctx.arc(0, -0.15, 0.4, Math.PI, 0); ctx.stroke(); break;
+    case 'check': ctx.lineWidth = 0.3; ctx.moveTo(-0.7, 0.02); ctx.lineTo(-0.2, 0.55); ctx.lineTo(0.75, -0.6); ctx.stroke(); break;
     case 'gem': ctx.moveTo(0, -0.9); ctx.lineTo(0.7, -0.2); ctx.lineTo(0, 0.9); ctx.lineTo(-0.7, -0.2); ctx.closePath(); ctx.fill(); break;
     case 'ring': ctx.arc(0, 0, 0.8, 0, 7); ctx.stroke(); ctx.beginPath(); ctx.setLineDash([0.2, 0.18]); ctx.arc(0, 0, 0.45, 0, 7); ctx.stroke(); ctx.setLineDash([]); break;
     case 'fuse': ctx.arc(-0.3, 0, 0.5, 0, 7); ctx.stroke(); ctx.beginPath(); ctx.arc(0.3, 0, 0.5, 0, 7); ctx.stroke(); break;
     case 'staff': ctx.lineWidth = 0.18; ctx.moveTo(-0.6, 0.9); ctx.lineTo(0.35, -0.5); ctx.stroke(); ctx.beginPath(); ctx.arc(0.45, -0.62, 0.3, 0, 7); ctx.fill(); break;
     case 'bolt': drawEl('lightning', 0, 0, 1, c); break;
+    case 'warn': ctx.moveTo(0, -0.95); ctx.lineTo(0.95, 0.8); ctx.lineTo(-0.95, 0.8); ctx.closePath(); ctx.fill(); ctx.fillStyle = 'rgba(30,10,10,0.92)'; ctx.fillRect(-0.09, -0.4, 0.18, 0.7); ctx.beginPath(); ctx.arc(0, 0.55, 0.11, 0, 7); ctx.fill(); break;
+    case 'down': ctx.moveTo(0, 0.85); ctx.lineTo(0.75, -0.05); ctx.lineTo(0.3, -0.05); ctx.lineTo(0.3, -0.8); ctx.lineTo(-0.3, -0.8); ctx.lineTo(-0.3, -0.05); ctx.lineTo(-0.75, -0.05); ctx.closePath(); ctx.fill(); break;
     case 'vortex': for (let k = 0; k < 3; k++) { ctx.beginPath(); for (let i = 0; i <= 30; i++) { const t = i / 30, a = t * 4 + k * 2.1, r = 0.15 + t * 0.75; i ? ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r) : ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r); } ctx.stroke(); } break;
   }
   ctx.restore();
@@ -1974,30 +2263,46 @@ function drawPortrait(img, x, y, r, ring = '#e8ce8c') {
 function drawSpriteIcon(kind, x, y, s) { const im = IMG[kind]; if (!imgReady(kind)) return; const w = im.naturalWidth, h = im.naturalHeight, k = s / Math.max(w, h); ctx.drawImage(im, x - w * k / 2, y - h * k / 2, w * k, h * k); }
 
 // ---- Menus around a rune circle ---------------------------------------------------------------
+// the four fusion buttons on a Lv2 ring: right-up, right-down, left-down, left-up. Upgrade is at the top (-90deg) and
+// sell at the bottom (90deg), so no button ever sits on another
+const FUSE_ANG = [-Math.PI / 6, Math.PI / 6, Math.PI * 5 / 6, Math.PI * 7 / 6];
+// the ring button under the pointer: the nearest one, and on a tie the one drawn last (on top), so a click always hits what it shows
+function menuHit(items) {
+  let best = null, bd = Infinity;
+  for (const it of items) { const d = (mouse.x - it.x) ** 2 + (mouse.y - it.y) ** 2; if (d <= 27 * 27 && d <= bd) { bd = d; best = it; } }
+  return best;
+}
 function menuItems() {
   const sel = state.sel; if (!sel) return [];
   const s = sel.spot, t = s.tower, items = [];
   const at = (i, n, start = -Math.PI / 2) => start + i / n * Math.PI * 2;
   if (!t) {
-    EL.forEach((e, i) => items.push({ id: 'b-' + e, ang: at(i, 5), els: [e], cost: costBuild(), title: CONFIG.towers[e].name[0], tip: DESC[e], range: CONFIG.towers[e].r, act: () => buildTower(s, e) }));
+    EL.forEach((e, i) => items.push({ id: 'b-' + e, ang: at(i, 5), els: [e], cost: costBuild(), title: CONFIG.towers[e].name[0], tip: DESC[e], stats: statLine(e, towerStats({ els: [e], lv: 1, fusion: false })), key: String(i + 1), range: CONFIG.towers[e].r, act: () => buildTower(s, e) }));
   } else if (!t.fusion) {
-    if (t.lv < 3) items.push({ id: 'up', ang: -Math.PI / 2, icon: 'up', cost: costUp(t), title: CONFIG.towers[t.els[0]].name[t.lv] + ' (Lv' + (t.lv + 1) + ')', tip: '피해 x' + (t.lv === 1 ? tune.lv2_mult : (tune.lv3_mult / tune.lv2_mult).toFixed(2)) + ', 사거리 증가' + (t.lv === 1 ? ' · 2단계부터 융합 가능' : ' · 3단계는 융합할 수 없다'), range: towerStats({ ...t, lv: t.lv + 1 }).r, act: () => upgradeTower(t) });
-    if (t.lv === 2) { const others = EL.filter(e => e !== t.els[0]); others.forEach((e, i) => { const key = fusionKey(t.els[0], e); const known = save.codex.includes(key);
-      items.push({ id: 'f-' + e, ang: -Math.PI / 2 + (i + 1) / 5.6 * Math.PI * 2 - 0.15, els: [t.els[0], e], cost: costFusion(), title: (known ? CONFIG.fusions[key].name : '??? 융합') + ` (${EL_KO[EL.indexOf(t.els[0])]} + ${EL_KO[EL.indexOf(e)]})`, tip: known ? DESC[FUSION_KIND[key]] : '아직 만들어 본 적 없는 융합 마법', range: CONFIG.fusions[key].r, act: () => fuseTower(t, e) }); }); }
-    items.push({ id: 'sell', ang: Math.PI / 2, icon: 'sell', cost: -sellValue(t), title: '판매', tip: '쓴 금화의 ' + Math.round(tune.sell_refund * 100) + '%를 돌려받는다', act: () => sellTower(t) });
+    const arrows = (a, b) => '피해 ' + Math.round(a.dmg) + ' → ' + Math.round(b.dmg) + ' · 사거리 ' + a.r.toFixed(1) + ' → ' + b.r.toFixed(1); // before → after
+    if (t.lv < 3) { const cur = towerStats(t), nx = towerStats({ ...t, lv: t.lv + 1 });
+      items.push({ id: 'up', ang: -Math.PI / 2, icon: 'up', cost: costUp(t), title: CONFIG.towers[t.els[0]].name[t.lv] + ' (Lv' + (t.lv + 1) + ')', tip: '더 세고 더 멀리' + (t.lv === 1 ? ' · 2단계부터 융합 가능' : ' · 3단계는 융합할 수 없다'), stats: arrows(cur, nx), key: 'U', range: nx.r, range0: cur.r, act: () => upgradeTower(t) }); }
+    if (t.lv === 2) { const others = EL.filter(e => e !== t.els[0]); others.forEach((e, i) => { const key = fusionKey(t.els[0], e); const known = save.codex.includes(key), kind = FUSION_KIND[key];
+      const fst = known ? statLine(kind, towerStats({ els: key.split('+'), key, fusion: true, lv: 1 })) : (NO_AIR[kind] ? '하늘 ✕' : '하늘 ○');
+      items.push({ id: 'f-' + e, ang: FUSE_ANG[i], els: [t.els[0], e], cost: costFusion(), title: (known ? CONFIG.fusions[key].name : '??? 융합') + ` (${EL_KO[EL.indexOf(t.els[0])]} + ${EL_KO[EL.indexOf(e)]})`, tip: known ? DESC[kind] : FUSION_ROLE[kind] + ' · 처음 만들면 도감에 남아요', stats: fst, key: String(EL.indexOf(e) + 1), range: CONFIG.fusions[key].r, act: () => fuseTower(t, e) }); }); }
+    items.push({ id: 'sell', ang: Math.PI / 2, icon: 'sell', cost: -sellValue(t), title: '판매', tip: '쓴 금화의 ' + Math.round(tune.sell_refund * 100) + '%를 돌려받는다', stats: '돌려받는 금화 ' + sellValue(t), key: 'Del', act: () => sellTower(t) });
   } else {
-    if (t.lv < 2) items.push({ id: 'up', ang: -Math.PI / 2, icon: 'up', cost: costAwaken(), title: CONFIG.fusions[t.key].name + ' · 각성', tip: '피해 x' + tune.fusion2_mult + ', 더 큰 마법', range: towerStats({ ...t, lv: 2 }).r, act: () => upgradeTower(t) });
-    items.push({ id: 'sell', ang: Math.PI / 2, icon: 'sell', cost: -sellValue(t), title: '판매', tip: '쓴 금화의 ' + Math.round(tune.sell_refund * 100) + '%를 돌려받는다', act: () => sellTower(t) });
+    if (t.lv < 2) { const cur = towerStats(t), nx = towerStats({ ...t, lv: 2 });
+      items.push({ id: 'up', ang: -Math.PI / 2, icon: 'up', cost: costAwaken(), title: CONFIG.fusions[t.key].name + ' · 각성', tip: '각성: ' + CONFIG.fusions[t.key].awakeDesc, stats: '피해 ' + Math.round(cur.dmg) + ' → ' + Math.round(nx.dmg) + ' · 사거리 ' + cur.r.toFixed(1) + ' → ' + nx.r.toFixed(1), key: 'U', range: nx.r, range0: cur.r, act: () => upgradeTower(t) }); }
+    items.push({ id: 'sell', ang: Math.PI / 2, icon: 'sell', cost: -sellValue(t), title: '판매', tip: '쓴 금화의 ' + Math.round(tune.sell_refund * 100) + '%를 돌려받는다', stats: '돌려받는 금화 ' + sellValue(t), key: 'Del', act: () => sellTower(t) });
   }
-  const c = toScreen(s.x, 0.5, s.z), R = 76 * Math.min(1, state.menuT * 6 + 0.3);
+  // the ring stays on screen: its centre is pulled in from the edges (the 3D range ring stays on the real spot)
+  const c0 = toScreen(s.x, 0.5, s.z), c = { x: Math.max(110, Math.min(W - 110, c0.x)), y: Math.max(160, Math.min(H - 120, c0.y)) }, R = 76 * Math.min(1, state.menuT * 6 + 0.3); // top 160: the upper button and its key badge clear the hearts/gold panel
+  state.menuC = c;
   for (const it of items) { it.x = c.x + Math.cos(it.ang) * R; it.y = c.y + Math.sin(it.ang) * R; it.can = it.cost <= 0 || state.gold >= it.cost; }
   return items;
 }
 function drawMenu(items) {
-  const s = state.sel.spot, c = toScreen(s.x, 0.5, s.z);
+  const c = state.menuC || toScreen(state.sel.spot.x, 0.5, state.sel.spot.z);
   ctx.save(); ctx.beginPath(); ctx.arc(c.x, c.y, 76, 0, 7); ctx.strokeStyle = 'rgba(232,206,140,0.35)'; ctx.lineWidth = 2; ctx.setLineDash([4, 6]); ctx.stroke(); ctx.restore();
+  const hov = menuHit(items), pick = state.menuPick && state.menuPick.sel === state.sel ? state.menuPick.id : null;
   for (const it of items) {
-    const hot = inCircle(it.x, it.y, 27);
+    const hot = it === hov || it.id === pick;
     const col = it.els ? EL_DIM[EL.indexOf(it.els[it.els.length - 1])] : it.id === 'sell' ? '#5a4416' : '#2a5a3a';
     roundButton(it.x, it.y, 25, hot, col, it.can ? (it.els ? EL_HEX[EL.indexOf(it.els[it.els.length - 1])] : '#e8ce8c') : 'rgba(120,120,130,0.6)');
     ctx.globalAlpha = it.can ? 1 : 0.45;
@@ -2006,11 +2311,14 @@ function drawMenu(items) {
     else drawIcon(it.icon, it.x, it.y, 12, it.icon === 'sell' ? '#ffd75a' : '#bff5c8');
     ctx.globalAlpha = 1;
     if (it.cost) { const lbl = it.cost > 0 ? String(it.cost) : '+' + (-it.cost); rrect(it.x - 22, it.y + 19, 44, 17, 8); ctx.fillStyle = 'rgba(10,12,24,0.85)'; ctx.fill(); text(lbl, it.x, it.y + 28, 13, it.can ? '#ffd75a' : '#ff8a7a', 'center', 800); }
+    if (it.key) { const kw = Math.max(16, measure(it.key, 11, 800) + 8); rrect(it.x + 18 - kw / 2, it.y - 28, kw, 16, 6); ctx.fillStyle = 'rgba(10,12,24,0.88)'; ctx.fill(); ctx.strokeStyle = 'rgba(255,230,168,0.55)'; ctx.lineWidth = 1; ctx.stroke(); text(it.key, it.x + 18, it.y - 20, 11, '#ffe6a8', 'center', 800); } // hotkey badge
   }
-  const hov = items.find(it => inCircle(it.x, it.y, 27));
+  for (const it of items) if (it.id === pick) { ctx.beginPath(); ctx.arc(it.x + 19, it.y + 15, 10, 0, 7); ctx.fillStyle = '#3aa05a'; ctx.fill(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke(); drawIcon('check', it.x + 19, it.y + 15, 6, '#fff'); } // touch: picked, tap again to do it
   if (hov) {
-    const w = Math.max(measure(hov.title, 17, 800), measure(hov.tip, 14)) + 28, x = Math.max(10, Math.min(W - w - 10, c.x - w / 2)), y = c.y + 110 > H - 90 ? c.y - 190 : c.y + 112;
-    panel(x, y, w, 62, 0.92); text(hov.title, x + 14, y + 20, 17, '#ffe6a8', 'left', 800); text(hov.tip, x + 14, y + 44, 14, '#d8def0', 'left', 500);
+    const sure = hov.id === pick ? (hov.can ? ' · 한 번 더 누르면 결정' : ' · 금화가 모자라요') : '';
+    const w = Math.max(measure(hov.title + sure, 17, 800), measure(hov.tip, 14), hov.stats ? measure(hov.stats, 13.5, 700) : 0) + 28, x = Math.max(10, Math.min(W - w - 10, c.x - w / 2)), y = c.y + 110 > H - 110 ? c.y - 212 : c.y + 112;
+    panel(x, y, w, 84, 0.92); text(hov.title, x + 14, y + 20, 17, '#ffe6a8', 'left', 800); if (sure) text(sure, x + 14 + measure(hov.title, 17, 800), y + 20, 17, hov.can ? '#8ff0a8' : '#ff8a7a', 'left', 800); text(hov.tip, x + 14, y + 44, 14, '#d8def0', 'left', 500);
+    if (hov.stats) text(hov.stats, x + 14, y + 66, 13.5, '#9fe0ff', 'left', 700);
   }
 }
 
@@ -2023,7 +2331,7 @@ const COUNTER = {
   bat: ['하늘을 날아 땅 공격을 피한다', '바람이 끌어내리고 번개가 맞힌다'],
   shaman: ['주변 몬스터를 치료한다', '낙뢰(Q)나 번개로 먼저 잡자'],
   golem: ['대지에 강하고 방벽을 빨리 부순다', '플라스마처럼 오래 지지는 마법으로'],
-  boss: ['근처 마법진을 잠시 봉인한다', '마법진을 길 곳곳에 넓게 퍼뜨리자'],
+  get boss() { return ['근처 마법진을 봉인하고, 반쯤 다치면 분노한다', `보라색 원이 뜨면 대비하고, 봉인된 마법진은 ${tune.seal_clicks}번 눌러 풀자`]; },
 };
 function enemyTags(kind, lives = true) {
   const d = ENEMY[kind], tags = ['속도 ' + tune[kind + '_speed']];
@@ -2048,8 +2356,8 @@ function drawIntro(kind) {
   text(enemyTags(kind), x + 266, y + 176, 13.5, '#c8d4f0', 'left', 600);
   text('이렇게 막자', x + 266, y + 214, 14, '#9fe0ff', 'left', 800);
   text(c[1], x + 266, y + 240, 16, '#ffffff', 'left', 700);
-  const k = 0.6 + 0.4 * Math.sin(state.t * 4); ctx.globalAlpha = k;
-  text('클릭하거나 Space로 계속', W / 2, y + 294, 14, '#aab4cc', 'center', 600); ctx.globalAlpha = 1;
+  const k = 0.8 + 0.2 * Math.sin((state.vt || 0) * 4); ctx.globalAlpha = k; // stays readable even while play is paused under the card
+  text('클릭하거나 Space로 계속', W / 2, y + 294, 15, '#e6ecfa', 'center', 700); ctx.globalAlpha = 1;
 }
 function enemyAtMouse() {
   let best = null, bd = 1e9;
@@ -2063,7 +2371,13 @@ function enemyAtMouse() {
 const PRIO_BTN = () => [W - 182, H - 52, 160, 28];
 
 // ---- HUD ------------------------------------------------------------------------------------
-const HUD = { speed: [W - 118, 34, 24], pause: [W - 58, 34, 24], q: [178, H - 50, 27], e: [244, H - 50, 27] };
+// how the flag shows the next wave's pacing tag (s: in the preview panel, short: pill under the flag)
+const WAVE_TAG_UI = {
+  rush: { s: '대규모 습격 — 미리 마법진을 늘려 두세요', short: '대규모 습격', c: '#ff8a7a', icon: 'warn' },
+  rest: { s: '숨 고르기 — 지금 강화하세요', short: '숨 고르기', c: '#a8f0c0' },
+  teach: { s: '새로운 적 등장', short: '새로운 적', c: '#ffd84a' },
+};
+const HUD = { speed: [W - 118, 34, 24], pause: [W - 58, 34, 24], q: [178, H - 45, 26], e: [244, H - 45, 26] };
 function skillReady(k) { return k === 'Q' ? state.cdQ <= 0 : state.cdE <= 0; }
 function drawHUD(items) {
   // world-anchored: health bars, hold marks and popups
@@ -2075,47 +2389,76 @@ function drawHUD(items) {
   if (!H0.dead) { const s = toScreen(H0.x, HERO_H + 0.25, H0.z); bar(s.x - 26, s.y - 4, 52, 8, H0.hp / H0.max, '#5ac8ff', '#a8f0ff'); }
   for (const p of state.pops) {
     const k = p.t / p.max, s = p.sx != null ? { x: p.sx, y: p.sy } : toScreen(p.x, p.y, p.z);
-    ctx.globalAlpha = Math.min(1, k * 3); textOut(p.s, s.x, s.y - (1 - k) * 34, p.size, p.color); ctx.globalAlpha = 1;
+    ctx.globalAlpha = Math.min(1, k * 3); textOut(p.s, s.x, p.sx != null ? s.y - (1 - k) * 34 : Math.max(74, s.y - (1 - k) * 34), p.size, p.color); ctx.globalAlpha = 1; // world pops stay below the top HUD
   }
   // spawn flags: call the next wave, preview what comes
   const st = stageCfg(), more = state.wave < st.waves.length, ready = more && (state.wave === 0 || (state.nextT != null));
   if (ready) for (let pi = 0; pi < PATHS.length; pi++) {
-    const s = spawnScreen(pi), hot = inCircle(s.x, s.y, 28), pulse = state.wave === 0 ? 1 + 0.08 * Math.sin(state.t * 6) : 1;
+    const s = spawnScreen(pi), hot = inCircle(s.x, s.y, 28) && !state.hoverItem, pulse = state.wave === 0 ? 1 + 0.08 * Math.sin(state.t * 6) : 1;
     roundButton(s.x, s.y, 26 * pulse, hot, '#5a2a2a', '#ffb070');
-    if ((state.nextT != null)) { ctx.beginPath(); ctx.arc(s.x, s.y, 31, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (state.nextT / tune.wave_gap)); ctx.strokeStyle = '#ffd27a'; ctx.lineWidth = 4; ctx.stroke(); }
+    if ((state.nextT != null)) { ctx.beginPath(); ctx.arc(s.x, s.y, 31, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, state.nextT / (state.gapNow || tune.wave_gap))); ctx.strokeStyle = '#ffd27a'; ctx.lineWidth = 4; ctx.stroke(); }
     drawIcon('flag', s.x + 2, s.y, 13, '#ffe0b0');
-    if (pi === 0 && (hot || state.wave === 0)) {
-      const comp = waveComposition(state.wave), w = 66 + comp.length * 62, x = Math.max(10, Math.min(W - w - 10, s.x + 40)), y = Math.max(80, s.y - 34);
-      panel(x, y, w, 96, 0.92);
-      text(state.wave === 0 ? '전투 시작 (Space)' : `다음 웨이브 ${state.wave + 1} · 조기 호출 +${Math.round(state.nextT * tune.early_bonus)} 금화`, x + 14, y + 18, 14, '#ffe6a8', 'left', 800);
-      comp.forEach(([k, c], i) => { drawSpriteIcon(k, x + 44 + i * 62, y + 56, 44); textOut('x' + c, x + 62 + i * 62, y + 78, 14, '#fff', 'center'); });
-      if (hot) { const tips = comp.map(([k]) => ENEMY[k]).filter(d => d.tip); if (tips.length) { const lines = tips.map(d => d.name + ': ' + d.tip); const tw = Math.max(...lines.map(l => measure(l, 13))) + 24; panel(x, y + 100, tw, 12 + lines.length * 19, 0.92); lines.forEach((l, i) => text(l, x + 12, y + 116 + i * 19, 13, '#d8def0', 'left', 500)); } }
+    const tagI = WAVE_TAG_UI[waveTag(state.wave)];
+    if (tagI && !hot && !(pi === 0 && state.wave === 0)) { // small pill under the flag: what kind of wave is next
+      const pw = measure(tagI.short, 12, 800) + (tagI.icon ? 34 : 20); rrect(s.x - pw / 2, s.y + 34, pw, 20, 10); ctx.fillStyle = 'rgba(14,12,24,0.88)'; ctx.fill(); ctx.strokeStyle = tagI.c; ctx.lineWidth = 1.5; ctx.stroke();
+      if (tagI.icon) drawIcon(tagI.icon, s.x - pw / 2 + 14, s.y + 44, 6, tagI.c);
+      text(tagI.short, s.x + (tagI.icon ? 7 : 0), s.y + 45, 12, tagI.c, 'center', 800);
+    }
+    if (hot || (state.wave === 0 && pi === 0 && !state.sel)) { // each flag previews what comes down its own road (the always-on first preview steps aside for an open ring)
+      const title = state.wave === 0 ? '전투 시작 (Space)' : `다음 웨이브 ${state.wave + 1} · 조기 호출 +${earlyBonus()} 금화`;
+      const comp = waveComposition(state.wave, PATHS.length > 1 ? pi : null), dy = tagI ? 22 : 0, bw = tagI ? measure(tagI.s, 13, 800) + (tagI.icon ? 46 : 30) : 0, w = Math.max(66 + Math.max(1, comp.length) * 62, bw, measure(title, 14, 800) + 28), x = Math.max(10, Math.min(W - w - 10, s.x + 40)), y = Math.max(80, s.y - 34);
+      panel(x, y, w, 110 + dy, 0.92);
+      text(title, x + 14, y + 18, 14, '#ffe6a8', 'left', 800);
+      if (tagI) { if (tagI.icon) drawIcon(tagI.icon, x + 22, y + 39, 7, tagI.c); text(tagI.s, x + (tagI.icon ? 34 : 14), y + 40, 13, tagI.c, 'left', 800); }
+      if (!comp.length) text('이번엔 조용함', x + 14, y + 62 + dy, 14, '#a8f0c0', 'left', 700);
+      comp.forEach(([k, c], i) => { drawSpriteIcon(k, x + 44 + i * 62, y + 54 + dy, 42); textOut('x' + c, x + 62 + i * 62, y + 74 + dy, 14, '#fff', 'center');
+        const d = ENEMY[k], tg = !save.seen.includes(k) ? ['새로운 적', '#ffd84a'] : d.fly ? ['하늘', '#9fe0ff'] : d.resist ? [EL_KO[EL.indexOf(d.resist)] + ' 저항', '#ffb070'] : null;
+        if (tg) text(tg[0], x + 44 + i * 62, y + 94 + dy, 11, tg[1], 'center', 800); });
+      if (hot) { const tips = comp.map(([k]) => ENEMY[k]).filter(d => d.tip); if (tips.length) { const lines = tips.map(d => d.name + ': ' + d.tip); const tw = Math.max(...lines.map(l => measure(l, 13))) + 24; panel(x, y + 114 + dy, tw, 12 + lines.length * 19, 0.92); lines.forEach((l, i) => text(l, x + 12, y + 130 + dy + i * 19, 13, '#d8def0', 'left', 500)); } }
     }
   }
-  // top-left: hearts, gold, wave
+  // top-left: hearts, gold, wave. A monster walking under the panel (the gate's top-left road) shows through it
+  const underHud = state.enemies.some(en => { if (en.dead || en.leaked) return false; const p = toScreen(en.x, en.y + en.h * 0.5, en.z); return p.x < 420 && p.y < 100; });
+  hudFx.topA = (hudFx.topA ?? 1) + ((underHud ? 0.45 : 1) - (hudFx.topA ?? 1)) * 0.15; ctx.globalAlpha = hudFx.topA;
   panel(14, 12, 352, 46, 0.82);
-  drawIcon('heart', 40, 35, 12, state.leakFlash > 0 && Math.sin(state.t * 30) > 0 ? '#ffffff' : '#ff5a6a'); textOut(String(state.lives), 60, 36, 22, '#fff', 'left');
-  drawIcon('coin', 124, 35, 12, '#ffd04a'); textOut(String(Math.floor(state.gold)), 144, 36, 22, '#ffe7a0', 'left');
+  { const hb = 1 + (state.heartBump || 0) * 0.6; // a leak swells the heart and its number for a moment
+    drawIcon('heart', 40, 35, 12 * hb, state.leakFlash > 0 && Math.sin(state.t * 30) > 0 ? '#ffffff' : '#ff5a6a'); textOut(String(state.lives), 60, 36, 22 * hb, state.heartBump > 0 ? '#ffb0b8' : '#fff', 'left'); }
+  { const gb = 1 + 0.22 * hudFx.bump; // the counter counts up and pops as each coin lands
+    drawIcon('coin', COIN_HUD.x, COIN_HUD.y, 12 * gb, hudFx.bump > 0.5 ? '#fff0a8' : '#ffd04a'); textOut(String(Math.floor(hudFx.goldShown)), 144, 36, 22 * gb, '#ffe7a0', 'left'); }
+  for (const c of hudFx.coins) { if (c.delay > 0) continue; const p = coinPos(c); ctx.globalAlpha = Math.min(1, c.t * 6 + 0.3); drawIcon('coin', p.x, p.y, 7 * (1 + 0.35 * Math.sin(Math.PI * c.t)), '#ffd04a'); ctx.globalAlpha = 1; }
   drawIcon('skull', 236, 35, 11, '#d8c8ff'); textOut(state.mode === 'endless' ? String(state.wave) : `${state.wave}/${st.waves.length}`, 254, 36, 20, '#fff', 'left');
   if (state.mode === 'hero') { drawIcon('crown', 296, 35, 10, '#ffd84a'); text('영웅 도전', 352, 36, 14, '#ffd84a', 'right', 800); }
   else if (state.mode === 'endless') text('최고 ' + save.endless, 352, 36, 14, '#9fe0ff', 'right', 800);
   else text(st.name, 352, 36, 14, '#c8cde0', 'right', 700);
+  if (state.diff !== 1) { const dl = DIFF_KO[state.diff], dc = state.diff === 0 ? '#a8f0c0' : '#ff9a8a', dw = measure(dl, 13, 800) + 22; rrect(374, 23, dw, 24, 12); ctx.fillStyle = 'rgba(14,12,24,0.88)'; ctx.fill(); ctx.strokeStyle = dc; ctx.lineWidth = 1.5; ctx.stroke(); text(dl, 374 + dw / 2, 36, 13, dc, 'center', 800); } // 쉬움 / 어려움 tag
+  ctx.globalAlpha = 1;
   // top-right: speed and pause
   for (const [k, ic] of [['speed', state.speed === 2 ? 'fast' : 'play'], ['pause', 'pause']]) { const [x, y, r] = HUD[k]; roundButton(x, y, r, inCircle(x, y, r), state.speed === 2 && k === 'speed' ? '#5a4a1a' : '#2a3358'); drawIcon(ic, x, y, 11, '#fff'); }
   textOut('x' + state.speed, HUD.speed[0], HUD.speed[1] + 34, 13, '#ffe7a0');
   // bottom-left: the weather mage
   panel(12, H - 104, 300, 92, 0.85, 46);
   drawPortrait(IMG.hero_face, 58, H - 58, 40, H0.dead ? '#777' : '#9fe0ff');
-  if (H0.dead) { ctx.beginPath(); ctx.arc(58, H - 58, 40, 0, 7); ctx.fillStyle = 'rgba(10,10,20,0.6)'; ctx.fill(); textOut(Math.ceil(H0.respawnT) + '', 58, H - 58, 26, '#fff'); }
+  if (H0.dead) { ctx.beginPath(); ctx.arc(58, H - 58, 40, 0, 7); ctx.fillStyle = 'rgba(10,10,20,0.6)'; ctx.fill(); textOut('부활까지', 58, H - 78, 12, '#ffcfc4'); textOut(Math.ceil(H0.respawnT) + '', 58, H - 54, 26, '#fff'); }
   textOut('Lv' + H0.lv, 58, H - 16, 14, '#9fe8ff');
   bar(106, H - 96, 196, 13, H0.hp / H0.max, '#3aa0ff', '#9fe8ff', Math.ceil(H0.hp) + ' / ' + Math.ceil(H0.max));
+  { const xi = heroLevelFromXp(save.heroXp); bar(106, H - 81, 196, 6, xi.lv >= 10 ? 1 : xi.xp / xi.need, '#7a6aff', '#c8b8ff'); } // battle XP bar
+  const foes = state.enemies.some(en => !en.dead && !en.leaked);
   for (const k of ['Q', 'E']) {
-    const [x, y, r] = HUD[k.toLowerCase()], cd = k === 'Q' ? state.cdQ / (tune.strike_cooldown * skillCdMult()) : state.cdE / (tune.eye_cooldown * skillCdMult()), hot = inCircle(x, y, r);
+    const [x, y, r] = HUD[k.toLowerCase()], cd = k === 'Q' ? state.cdQ / qCooldown() : state.cdE / eCooldown(), hot = inCircle(x, y, r), tier = heroTier(k), fx0 = state.readyFx[k];
     roundButton(x, y, r, hot && cd <= 0, k === 'Q' ? '#3a2a6a' : '#1a3a6a', state.aim === k ? '#ffffff' : '#e8ce8c');
+    if (cd <= 0 && foes && !fx0) { ctx.save(); ctx.globalAlpha = 0.25 + 0.25 * Math.sin(state.t * Math.PI); ctx.beginPath(); ctx.arc(x, y, r + 3, 0, 7); ctx.strokeStyle = k === 'Q' ? '#e0c8ff' : '#9fdcff'; ctx.lineWidth = 3; ctx.shadowColor = ctx.strokeStyle; ctx.shadowBlur = 12; ctx.stroke(); ctx.restore(); } // ready: a soft glow
+    if (fx0 > 0) { const kk = fx0 / Math.max(0.01, tune.skill_ready_flash); ctx.save(); ctx.globalAlpha = kk; ctx.beginPath(); ctx.arc(x, y, r + 4 + (1 - kk) * 14, 0, 7); ctx.strokeStyle = '#ffd84a'; ctx.lineWidth = 3; ctx.stroke(); ctx.restore(); } // just came back
     drawIcon(k === 'Q' ? 'bolt' : 'vortex', x, y, 14, k === 'Q' ? '#e0c8ff' : '#9fdcff');
     if (cd > 0) { ctx.beginPath(); ctx.moveTo(x, y); ctx.arc(x, y, r - 2, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * cd); ctx.closePath(); ctx.fillStyle = 'rgba(8,10,20,0.7)'; ctx.fill(); textOut(Math.ceil(k === 'Q' ? state.cdQ : state.cdE) + '', x, y, 16, '#fff'); }
-    textOut(k, x + r * 0.72, y - r * 0.72, 13, '#ffe6a8');
-    if (hot) { const t1 = k === 'Q' ? '낙뢰 (Q)' : '태풍의 눈 (E)', t2 = k === 'Q' ? '커서 위치에 번개 · 큰 피해와 기절' : '커서 위치에 큰 회오리 · 적을 붙잡고 갈아버린다'; const w = measure(t2, 13) + 26; panel(x - 30, y - 92, w, 54, 0.92); text(t1, x - 18, y - 74, 15, '#ffe6a8', 'left', 800); text(t2, x - 18, y - 52, 13, '#d8def0', 'left', 500); }
+    textOut(k, x - r * 0.82, y + r * 0.72, 12, '#ffe6a8'); if (tier > 1) textOut(['', 'II', 'III'][tier - 1], x + r * 0.82, y + r * 0.72, 12, '#9fe8ff');
+    if (hot) {
+      const t1 = TIER_NAME[k][tier - 1] + ' (' + k + ')', t2 = k === 'Q' ? '커서 위치에 번개 · 큰 피해와 기절' + (tier >= 2 ? ' · 주변 ' + tune.strike_chain_count + '마리 연쇄' : '') : '커서 위치에 큰 회오리 · 적을 붙잡고 갈아버린다' + (tier >= 3 ? ' · 끝에 폭발' : '');
+      const t3 = k === 'Q' ? '피해 ' + Math.round(tune.strike_damage * heroMult()) + ' · 기절 ' + +(tune.strike_stun + (tier >= 3 ? tune.strike_up_stun : 0)).toFixed(1) + '초 · 대기 ' + Math.round(qCooldown()) + '초'
+        : '초당 피해 ' + Math.round(tune.eye_dps * heroMult()) + ' · ' + +(tune.eye_time + (tier >= 2 ? tune.eye_up_time : 0)).toFixed(2) + '초 동안 붙잡기 · 대기 ' + Math.round(eCooldown()) + '초';
+      const nx = tierLevels(k)[tier - 1], t4 = nx != null ? '다음 강화: Lv' + nx + ' ' + TIER_NAME[k][tier] : '최대 강화';
+      const w = Math.max(measure(t2, 13), measure(t3, 13), measure(t1, 15, 800)) + 26, px = Math.min(x - 30, W - w - 10);
+      panel(px, y - 148, w, 94, 0.92); text(t1, px + 12, y - 130, 15, '#ffe6a8', 'left', 800); text(t2, px + 12, y - 108, 13, '#d8def0', 'left', 500); text(t3, px + 12, y - 88, 13, '#ffd27a', 'left', 700); text(t4, px + 12, y - 68, 12.5, nx != null ? '#9fe8ff' : '#c8b8ff', 'left', 600);
+    }
   }
   // the tapped monster
   if (state.inspect && (state.inspect.dead || state.inspect.leaked)) state.inspect = null;
@@ -2125,35 +2468,52 @@ function drawHUD(items) {
     panel(x, y, 338, 124, 0.9);
     monsterBadge(en.kind, x + 54, y + 62, 40);
     text(en.def.name, x + 108, y + 24, 18, '#ffe6a8', 'left', 800);
+    text(`처치 금화 ${en.bounty || en.def.gold}`, x + 322, y + 24, 13, '#ffd75a', 'right', 800);
     bar(x + 108, y + 40, 214, 14, en.hp / en.max, '#e04a4a', '#ff9a8a', Math.ceil(en.hp) + ' / ' + Math.ceil(en.max));
     text(enemyTags(en.kind, false), x + 108, y + 74, 12, '#c8d4f0', 'left', 600);
     text(COUNTER[en.kind][1], x + 108, y + 100, 12.5, '#9fe0ff', 'left', 700);
   }
+  // sealed circles: a small tag that says how many clicks break the seal
+  for (const t of state.towers) {
+    if (t.silenced > 0) { const p = toScreen(t.x, t.topY + 0.4, t.z); textOut('봉인 · 클릭 ' + Math.max(1, tune.seal_clicks - (t.sealHits || 0)), p.x, Math.max(74, p.y), 13, '#e0c8ff'); }
+    else if (t.sealWarn > 0) { const p = toScreen(t.x, t.topY + 0.4, t.z); textOut('봉인 예고!', p.x, Math.max(74, p.y), 13, '#c79bff'); }
+  }
   // selected tower card
   if (state.sel && state.sel.spot.tower) {
-    const t = state.sel.spot.tower, st2 = towerStats(t), x = W - 312, y = H - 150;
-    panel(x, y, 298, 136, 0.88);
+    const t = state.sel.spot.tower, st2 = towerStats(t), ex = t.fusion ? 20 : 0, x = W - 312, y = H - 174 - ex;
+    panel(x, y, 298, 160 + ex, 0.88);
     if (PRIO_KINDS[towerKind(t)]) { const [bx, by, bw, bh] = PRIO_BTN(), hot = inRect(bx, by, bw, bh); text('공격 순서 (T)', x + 14, by + bh / 2 + 1, 13, '#aab4cc', 'left', 700); rrect(bx, by, bw, bh, bh / 2); ctx.fillStyle = hot ? '#4e5c9a' : '#2a3358'; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = '#e8ce8c'; ctx.stroke(); textOut('◀ ' + PRIOS[t.prio || 0] + ' ▶', bx + bw / 2, by + bh / 2 + 1, 14, '#ffe6a8'); }
-    else text('주변 전체에 효과 · 순서 없음', x + 14, y + 112, 12.5, '#8a94ac', 'left', 600);
+    else text('주변 전체에 효과 · 순서 없음', x + 14, y + 136 + ex, 12.5, '#8a94ac', 'left', 600);
     t.els.forEach((e, i) => drawEl(e, x + 26 + i * 22, y + 26, 10, EL_HEX[EL.indexOf(e)]));
     text(towerName(t), x + 30 + t.els.length * 22, y + 26, 18, '#ffe6a8', 'left', 800);
-    text(DESC[towerKind(t)], x + 14, y + 54, 12.5, '#d8def0', 'left', 500);
-    text(`사거리 ${st2.r.toFixed(1)} · 준 피해 ${Math.round(t.dealt)}` + (t.silenced > 0 ? ' · 봉인됨!' : ''), x + 14, y + 80, 13, '#aab4cc', 'left', 600);
+    wrapText(DESC[towerKind(t)], x + 14, y + 52, 270, 12.5, '#d8def0', 500, 17); // two lines inside the card
+    if (t.fusion) { const aw = (t.lv === 2 ? '각성 완료 · ' : '각성 효과: ') + CONFIG.fusions[t.key].awakeDesc, as = Math.max(9.5, Math.min(12, 12 * 270 / measure(aw, 12, 600))); text(aw, x + 14, y + 92, as, t.lv === 2 ? '#ffd84a' : '#c9b47a', 'left', 600); }
+    const sl = statLine(towerKind(t), st2) + (t.silenced > 0 ? ' · 봉인됨!' : ''), ss = Math.max(10, Math.min(13, 13 * 270 / measure(sl, 13, 700)));
+    text(sl, x + 14, y + 92 + ex, ss, t.silenced > 0 ? '#e0c8ff' : '#9fe0ff', 'left', 700);
+    text('준 피해 ' + Math.round(t.dealt) + ' · 처치 ' + (t.kills || 0), x + 14, y + 112 + ex, 13, '#aab4cc', 'left', 600);
   }
-  // banner, hints, discoveries, the boss bar
-  if (state.banner) { const b = state.banner, k = b.t / b.max, a = Math.min(1, k * 4, (1 - k) * 8 + 0.2); ctx.globalAlpha = a; const w = measure(b.s, 34, 900) + 80; const g = ctx.createLinearGradient(W / 2 - w / 2, 0, W / 2 + w / 2, 0); g.addColorStop(0, 'rgba(10,12,30,0)'); g.addColorStop(0.2, 'rgba(10,12,30,0.75)'); g.addColorStop(0.8, 'rgba(10,12,30,0.75)'); g.addColorStop(1, 'rgba(10,12,30,0)'); ctx.fillStyle = g; ctx.fillRect(W / 2 - w / 2, 92, w, 56); textGlow(b.s, W / 2, 121, 34, b.color, b.color); ctx.globalAlpha = 1; }
+  // banner, hints, discoveries, the boss bar (the banner moves down under the boss bar while it shows)
+  const boss = state.enemies.find(e => e.boss && !e.dead), by0 = boss ? 132 : 92;
+  if (state.banner) { const b = state.banner, k = b.t / b.max, a = Math.min(1, k * 4, (1 - k) * 8 + 0.2); ctx.globalAlpha = a; const w = measure(b.s, 34, 900) + 80; const g = ctx.createLinearGradient(W / 2 - w / 2, 0, W / 2 + w / 2, 0); g.addColorStop(0, 'rgba(10,12,30,0)'); g.addColorStop(0.2, 'rgba(10,12,30,0.75)'); g.addColorStop(0.8, 'rgba(10,12,30,0.75)'); g.addColorStop(1, 'rgba(10,12,30,0)'); ctx.fillStyle = g; ctx.fillRect(W / 2 - w / 2, by0, w, 56); textGlow(b.s, W / 2, by0 + 29, 34, b.color, b.color); ctx.globalAlpha = 1; }
   const hint = currentHint();
+  if (buildHintOn() && !state.sel) { const best = state.spots.find(s => s.coverRank === 0); if (best && !best.tower) { const p = toScreen(best.x, 0.3, best.z), bob = Math.abs(Math.sin(state.t * 4)) * 12; ctx.save(); ctx.shadowColor = '#ffd27a'; ctx.shadowBlur = 14; drawIcon('down', p.x, p.y - 58 - bob, 20, '#ffe6a0'); ctx.restore(); } } // the first build: an arrow over the best spot
+  if (hint && hint.id === 'fuse' && !state.sel) for (const t of state.towers) if (!t.fusion && t.lv === 2) { const p = toScreen(t.x, 0.1, t.z), k = 0.5 + 0.5 * Math.sin(state.t * 5); ctx.save(); ctx.globalAlpha = 0.35 + 0.5 * k; ctx.beginPath(); ctx.ellipse(p.x, p.y, 40 + k * 6, 16 + k * 3, 0, 0, 7); ctx.strokeStyle = '#ffe6a0'; ctx.lineWidth = 3; ctx.shadowColor = '#ffd27a'; ctx.shadowBlur = 12; ctx.stroke(); ctx.restore(); } // Lv2 circles pulse while the fuse hint shows
   if (hint && !state.sel) { const w = measure(hint.s, 18, 700) + 50; panel(W / 2 - w / 2, H - 70, w, 42, 0.9); textOut(hint.s, W / 2, H - 49, 18, '#fff4cc', 'center', 700); }
   if (state.newCodex) { const nc = state.newCodex, k = Math.min(1, (3.2 - nc.t) * 4), x = W - 300 * k + 0, y = 120; panel(x, y, 286, 88, 0.92); text('새 융합 발견! · 도감에 기록', x + 16, y + 22, 14, '#9fe8ff', 'left', 800);
     const [a, b] = nc.key.split('+'); drawEl(a, x + 28, y + 56, 12, EL_HEX[EL.indexOf(a)]); drawEl(b, x + 54, y + 56, 12, EL_HEX[EL.indexOf(b)]); text(CONFIG.fusions[nc.key].name, x + 76, y + 57, 22, '#ffffff', 'left', 900); }
-  const boss = state.enemies.find(e => e.boss && !e.dead);
-  if (boss) { const w = 520, x = W / 2 - w / 2; textOut(ENEMY.boss.name, W / 2, 74, 18, '#e6ccff'); bar(x, 84, w, 16, boss.hp / boss.max, '#7a3aff', '#d08aff'); }
-  if (state.aim) { textOut(state.aim === 'Q' ? '낙뢰: 내리칠 곳을 클릭' : '태풍의 눈: 부를 곳을 클릭', mouse.x, mouse.y - 36, 15, '#fff'); ctx.beginPath(); ctx.arc(mouse.x, mouse.y, 20, 0, 7); ctx.strokeStyle = '#e0c8ff'; ctx.lineWidth = 2; ctx.stroke(); }
+  if (boss) { const w = 520, x = W / 2 - w / 2, rage = boss.rage, blink = rage && Math.sin(state.t * 8) > 0;
+    textOut(ENEMY.boss.name + (rage ? ' · 분노!' : ''), W / 2, 74, 18, rage ? '#ffb0e0' : '#e6ccff');
+    bar(x, 84, w, 16, boss.hp / boss.max, rage ? '#ff4fb0' : '#7a3aff', rage ? '#ffb0e0' : '#d08aff');
+    if (blink) { rrect(x - 2, 82, w + 4, 20, 10); ctx.strokeStyle = '#ff7ac8'; ctx.lineWidth = 2.5; ctx.stroke(); }
+    if (!rage && tune.boss_rage_at > 0) { const nx = x + 2 + (w - 4) * tune.boss_rage_at; ctx.fillStyle = '#ffd84a'; ctx.fillRect(nx - 1.5, 81, 3, 22); drawIcon('skull', nx, 112, 7, '#ffd84a'); } } // the gold notch: where it flies into a rage
+  if (state.aim) { textOut(state.aim === 'Q' ? '낙뢰: 내리칠 곳을 클릭' : '태풍의 눈: 부를 곳을 클릭', mouse.x, mouse.y - 36, 15, '#fff'); }
   if (items.length) drawMenu(items);
   if (state.whiteout > 0) { ctx.fillStyle = `rgba(230,225,255,${state.whiteout * 1.2})`; ctx.fillRect(0, 0, W, H); }
   if (state.leakFlash > 0) { const g = ctx.createRadialGradient(W / 2, H / 2, H * 0.3, W / 2, H / 2, H * 0.9); g.addColorStop(0, 'rgba(255,0,40,0)'); g.addColorStop(1, `rgba(255,30,60,${state.leakFlash * 0.5})`); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H); }
 }
-const skillCdMult = () => 1 - 0.12 * upgLv('storm');
+const skillCdMult = () => 1 - tune.upg_storm * upgEff('storm');
+const qCooldown = () => tune.strike_cooldown * skillCdMult() * (heroTier('Q') >= 3 ? 1 - tune.strike_up_cd : 1); // 낙뢰 III cuts the wait
+const eCooldown = () => tune.eye_cooldown * skillCdMult();
 
 // ---- Play input ------------------------------------------------------------------------------
 function spotAtMouse() {
@@ -2162,15 +2522,17 @@ function spotAtMouse() {
   return best;
 }
 function castSkill(k) {
-  const g = screenToGround(mouse.x, mouse.y); if (!g || state.hero.dead) { sfx('deny'); return; }
-  if (k === 'Q') { if (state.cdQ > 0) { sfx('deny'); return; } state.cdQ = tune.strike_cooldown * skillCdMult(); castStrike(g.x, g.z); }
-  else { if (state.cdE > 0) { sfx('deny'); return; } state.cdE = tune.eye_cooldown * skillCdMult(); castEye(g.x, g.z); }
+  if (state.hero.dead) { sfx('deny'); const [bx, by] = HUD[k.toLowerCase()]; popScreen(bx, by - 66, '부활 대기 ' + Math.ceil(state.hero.respawnT) + '초', '#ff9a8a', 14, 1); return; }
+  const g = screenToGround(mouse.x, mouse.y); if (!g) { sfx('deny'); return; }
+  if (k === 'Q') { if (state.cdQ > 0) { sfx('deny'); return; } state.cdQ = qCooldown(); castStrike(g.x, g.z); }
+  else { if (state.cdE > 0) { sfx('deny'); return; } state.cdE = eCooldown(); castEye(g.x, g.z); }
   state.hero.cast = 0.5; state.hero.face = g.x > state.hero.x ? 1 : -1; hintDone('hero'); state.aim = null;
 }
 function playInput() {
   state.menuT += STEP;
   const items = menuItems();
-  state.hoverItem = items.find(it => inCircle(it.x, it.y, 27)) || null;
+  if (state.menuPick && state.menuPick.sel !== state.sel) state.menuPick = null; // a picked button belongs to its ring
+  state.hoverItem = menuHit(items);
   state.hoverSpot = !state.sel ? spotAtMouse() : null;
   if (pressed('KeyF')) state.speed = state.speed === 1 ? 2 : 1;
   if (pressed('Space')) callWave();
@@ -2179,6 +2541,7 @@ function playInput() {
   if (state.sel) {
     const s = state.sel.spot, t = s.tower;
     EL.forEach((e, i) => { if (pressed('Digit' + (i + 1))) { if (!t) { if (buildTower(s, e)) state.sel = null; } else if (!t.fusion && t.lv === 2 && e !== t.els[0]) { if (fuseTower(t, e)) state.sel = null; } } });
+    if (t && t.silenced > 0 && (pressed('KeyU') || pressed('Backspace') || pressed('Delete'))) { sfx('deny'); hit.delete('KeyU'); hit.delete('Backspace'); hit.delete('Delete'); }
     if (pressed('KeyU') && t) { if (upgradeTower(t)) state.menuT = 0; }
     if (pressed('KeyT') && t && PRIO_KINDS[towerKind(t)]) { t.prio = ((t.prio || 0) + 1) % PRIOS.length; sfx('ui'); }
     if ((pressed('Backspace') || pressed('Delete')) && t) { sellTower(t); state.sel = null; }
@@ -2192,13 +2555,22 @@ function playInput() {
   if (inCircle(...HUD.q)) { state.aim = state.cdQ <= 0 ? 'Q' : null; sfx(state.aim ? 'ui' : 'deny'); return; }
   if (inCircle(...HUD.e)) { state.aim = state.cdE <= 0 ? 'E' : null; sfx(state.aim ? 'ui' : 'deny'); return; }
   { const t = state.sel && state.sel.spot.tower; if (t && PRIO_KINDS[towerKind(t)] && inRect(...PRIO_BTN())) { t.prio = ((t.prio || 0) + 1) % PRIOS.length; sfx('ui'); return; } }
+  // an open ring's buttons win over a spawn flag under them
+  const it = !state.aim && menuHit(items);
+  // touch has no hover: the first tap picks a button and shows what it does (and the range), the second tap does it
+  if (it && lastPointer === 'touch' && !(state.menuPick && state.menuPick.sel === state.sel && state.menuPick.id === it.id)) { state.menuPick = { sel: state.sel, id: it.id }; sfx('ui'); return; }
+  if (it) { state.menuPick = null; if (it.can) { it.act(); sfx('ui'); if (it.id === 'up' && state.sel && state.sel.spot.tower && state.sel.spot.tower.lv < (state.sel.spot.tower.fusion ? 2 : 3)) state.menuT = 0.2; else state.sel = null; } else sfx('deny'); return; }
   const st = stageCfg();
-  if (state.wave < st.waves.length && (state.wave === 0 || (state.nextT != null))) for (let pi = 0; pi < PATHS.length; pi++) { const s = spawnScreen(pi); if (inCircle(s.x, s.y, 30)) { callWave(); return; } }
+  if (state.wave < st.waves.length && (state.wave === 0 || (state.nextT != null))) { const sp = spotAtMouse(), spD = sp ? (p => Math.hypot(p.x - mouse.x, p.y - mouse.y))(toScreen(sp.x, 0.3, sp.z)) : 1e9; // a circle closer than the flag wins the tap
+    for (let pi = 0; pi < PATHS.length; pi++) { const s = spawnScreen(pi), fd = Math.hypot(s.x - mouse.x, s.y - mouse.y); if (fd < 30 && fd <= spD) { callWave(); return; } } }
   if (state.aim) { castSkill(state.aim); return; }
-  const it = items.find(i => inCircle(i.x, i.y, 27));
-  if (it) { if (it.can) { it.act(); sfx('ui'); if (it.id === 'up' && state.sel && state.sel.spot.tower && state.sel.spot.tower.lv < (state.sel.spot.tower.fusion ? 2 : 3)) state.menuT = 0.2; else state.sel = null; } else sfx('deny'); return; }
   const s = spotAtMouse();
-  if (s) { state.sel = state.sel && state.sel.spot === s ? null : { spot: s }; state.menuT = 0; sfx('ui'); return; }
+  // a sealed circle: each click chips at the seal instead of opening the menu
+  if (s && s.tower && s.tower.silenced > 0) { const t = s.tower; t.sealHits = (t.sealHits || 0) + 1; burst(t.x, t.topY, t.z, [0.75, 0.4, 1], 14, 4, 0.22, 0.5, 2); sfx('ui');
+    if (t.sealHits >= tune.seal_clicks) { t.silenced = 0; t.sealHits = 0; addPop(t.x, t.topY + 1, t.z, '봉인 해제!', '#9fe0ff', 22); shockRing(t.x, t.z, [0.6, 0.9, 1], 3, 0.5); events.push({ t: state.t, what: 'unseal' }); }
+    else addPop(t.x, t.topY + 0.8, t.z, String(tune.seal_clicks - t.sealHits), '#e0c8ff', 20, 0.6);
+    return; }
+  if (s) { state.sel =state.sel && state.sel.spot === s ? null : { spot: s }; state.menuT = 0; sfx('ui'); return; }
   const foe = enemyAtMouse(); if (foe) { state.inspect = state.inspect === foe ? null : foe; state.sel = null; sfx('ui'); return; }
   if (state.sel) { state.sel = null; return; }
   state.inspect = null;
@@ -2228,18 +2600,19 @@ function drawTitle() {
   text('5원소 · 15단계 · 융합 마법 10종 · 지역 4곳', 330, 286, 15, '#c8d4f0', 'left', 600);
   if (textButton('모험 시작', 74, 340, 240, 58, true) || pressed('Enter') || pressed('Space')) { scene = 'map'; sfx('ui'); mouse.click = false; }
   CONTROLS.forEach((c, i) => text(c, 76, 450 + i * 28, 16, '#b8c4e0', 'left', 500));
-  text(`별 ${starsTotal()} / 12 · 왕관 ${save.crowns.filter(Boolean).length} / 4 · 도감 ${save.codex.length} / 10` + (save.endless ? ` · 무한 최고 ${save.endless}` : ''), W - 30, H - 26, 15, '#d8def0', 'right', 600);
+  text(`별 ${starsTotal()} / ${starMax()} · 왕관 ${save.crowns.filter(Boolean).length} / 4 · 도감 ${save.codex.length} / 10` + (save.endless ? ` · 무한 최고 ${save.endless}` : ''), W - 30, H - 26, 15, '#d8def0', 'right', 600);
 }
 const MAP_NODES = [[250, 470], [500, 330], [770, 430], [1020, 270]];
 const THEME_COL = ['#7fbf4a', '#3f7a3a', '#4a9ac8', '#6a4aa8'];
 function stageUnlocked(i) { return i === 0 || save.stars[i - 1] > 0; }
 function drawMap() {
   drawBlurBg();
+  const modal = !save.diffPicked, clk = mouse.click; if (modal) mouse.click = false; // the first visit asks for a difficulty: clicks go to it, not the map
   textOut('지역 선택', W / 2, 62, 40, '#fff', 'center', 900);
-  text('지역을 깨면 남은 하트에 따라 별을 받는다 · 별 3개를 받으면 영웅 도전으로 왕관을 노린다', W / 2, 102, 16, '#c8d4f0');
+  text('지역을 깨면 남은 하트에 따라 별 · 별 3개면 영웅 도전으로 왕관 (왕관 = 마법서 별 +' + tune.crown_stars + ')', W / 2, 102, 16, '#c8d4f0');
   // trail between regions
   ctx.save(); ctx.setLineDash([10, 12]); ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(255,230,170,0.55)'; ctx.beginPath(); MAP_NODES.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.stroke(); ctx.restore();
-  let picked = -1, heroPick = -1, endless = false;
+  let picked = -1, heroPick = -1, endless = false, hover = -1;
   CONFIG.stages.forEach((st, i) => {
     const [x, y] = MAP_NODES[i], open = stageUnlocked(i), hot = open && inCircle(x, y, 56);
     ctx.save(); if (hot) { ctx.shadowColor = '#ffe6a0'; ctx.shadowBlur = 30; }
@@ -2249,30 +2622,88 @@ function drawMap() {
     else drawIcon('lock', x, y, 18, '#aaa');
     textOut((i + 1) + '. ' + st.name, x, y + 76, 22, open ? '#fff' : '#999');
     text(st.sub, x, y + 100, 14, open ? '#c8d4f0' : '#777');
+    for (let j = 0; j < 2; j++) { ctx.beginPath(); ctx.arc(x - 9 + j * 18, y + 120, 5, 0, 7); ctx.fillStyle = save.feats[i][j] ? '#ffd84a' : 'rgba(255,255,255,0.22)'; ctx.fill(); } // the region's two feats
+    if (hot) hover = i;
     for (let k = 0; k < 3; k++) drawIcon('star', x - 30 + k * 30, y - 70, 12, k < save.stars[i] ? '#ffd84a' : 'rgba(255,255,255,0.2)');
     if (hot && mouse.click) picked = i;
     if (save.crowns[i]) drawIcon('crown', x + 40, y - 44, 15, '#ffd84a');
-    if (open) { const ok = save.stars[i] >= 3; ctx.globalAlpha = ok ? 1 : 0.45; if (textButton(ok ? '도전' : '도전 ★3', x + 62, y - 18, 96, 36, ok && !save.crowns[i]) && ok) heroPick = i; ctx.globalAlpha = 1; }
+    if (open) { const ok = save.stars[i] >= 3; ctx.globalAlpha = ok ? 1 : 0.45; if (textButton(ok ? '도전' : '도전 ★3', x + 62, y - 18, 96, 36, ok && !save.crowns[i]) && ok) heroPick = i; ctx.globalAlpha = 1;
+      }
   });
-  { const ok = save.stars[3] > 0; ctx.globalAlpha = ok ? 1 : 0.45; if (textButton(ok ? `무한의 폭풍 · 최고 ${save.endless}` : '무한의 폭풍 (4지역 클리어)', 384, H - 86, 262, 52) && ok) endless = true; ctx.globalAlpha = 1; }
+  if (hover >= 0) drawGoals(hover);
+  { const ok = save.stars[3] > 0, got = starSources().endless, nx = (Math.floor(save.endless / tune.endless_star_every) + 1) * tune.endless_star_every;
+    if (ok) text(got < tune.endless_star_max ? `다음 별: 웨이브 ${nx}` : '무한의 폭풍 별을 모두 받았다', 384 + 131, H - 100, 13, '#9fe0ff', 'center', 700);
+    ctx.globalAlpha = ok ? 1 : 0.45; if (textButton(ok ? `무한의 폭풍 · 최고 ${save.endless}` : '무한의 폭풍 (4지역 클리어)', 384, H - 86, 262, 52) && ok) endless = true; ctx.globalAlpha = 1; }
   // hero card
   const lv = heroLevelFromXp(save.heroXp);
   panel(30, H - 120, 330, 96, 0.85); drawPortrait(IMG.hero_face, 80, H - 72, 36, '#9fe0ff');
-  text('견습 기상술사 · Lv' + lv.lv, 130, H - 92, 18, '#ffe6a8', 'left', 800); bar(130, H - 74, 210, 12, lv.lv >= 10 ? 1 : lv.xp / lv.need, '#3aa0ff', '#9fe8ff'); text('경험치는 지역을 오가도 남는다', 130, H - 46, 13, '#aab4cc', 'left', 500);
-  if (textButton(`마법서 (별 ${starsTotal() - starsSpent()})`, W - 560, H - 86, 200, 52)) { scene = 'book'; sfx('ui'); }
+  text('견습 기상술사 · Lv' + lv.lv, 130, H - 103, 17, '#ffe6a8', 'left', 800); bar(130, H - 92, 210, 10, lv.lv >= 10 ? 1 : lv.xp / lv.need, '#3aa0ff', '#9fe8ff');
+  // skill tiers: which level unlocks what (bright = learned, grey = still locked)
+  [['Q', 0, 130], ['Q', 1, 130], ['E', 0, 222], ['E', 1, 222]].forEach(([k, t, tx]) => { const L = tierLevels(k)[t], on = lv.lv >= L; text(TIER_NAME[k][t + 1].split(' · ')[0] + ' Lv' + L, tx, H - 68 + t * 16, 11.5, on ? (k === 'Q' ? '#e0c8ff' : '#9fdcff') : '#6a7088', 'left', on ? 800 : 600); });
+  text('경험치는 지역을 오가도 남는다', 130, H - 34, 12, '#aab4cc', 'left', 500);
+  if (textButton(`마법서 (별 ${starsFree()})`, W - 560, H - 86, 200, 52)) { scene = 'book'; sfx('ui'); }
   if (textButton(`융합 도감 ${save.codex.length}/10`, W - 346, H - 86, 190, 52)) { scene = 'codex'; sfx('ui'); }
   if (textButton('제목', W - 142, H - 86, 112, 52)) { scene = 'title'; sfx('ui'); }
+  // difficulty: cycles 쉬움 → 보통 → 어려움 (normal regions only; heroic and endless stay 보통)
+  if (!modal && textButton('난이도: ' + DIFF_KO[save.diff], W - 214, 22, 190, 44)) { save.diff = (save.diff + 1) % 3; writeSave(); sfx('ui'); }
+  if (modal) { mouse.click = clk; drawDiffModal(); mouse.click = false; } // Enter on it picks 보통 and goes on to the region, as before
   // Enter starts the furthest open region
   if (pressed('Enter')) { picked = 0; while (picked + 1 < CONFIG.stages.length && stageUnlocked(picked + 1)) picked++; }
   if (picked >= 0) { startStage(picked); scene = 'play'; sfx('wave'); mouse.click = false; }
   else if (heroPick >= 0) { startStage(heroPick, 'hero'); scene = 'play'; sfx('wave'); mouse.click = false; }
   else if (endless) { startStage(3, 'endless'); scene = 'play'; sfx('wave'); mouse.click = false; }
 }
+// the first map visit: pick how hard the monsters are. Stars are the same on every difficulty
+function diffCards() {
+  const pct = v => Math.round(Math.abs(v - 1) * 100);
+  return [
+    { d: 0, icon: 'heart', c: '#a8f0c0', line: '이야기와 마법을 즐기고 싶어요', fx: [`몬스터 체력 -${pct(tune.diff_easy_hp)}%`, `기상술사 체력 +${pct(tune.diff_easy_hero)}%`] },
+    { d: 1, icon: 'star', c: '#ffd84a', line: '알맞은 도전 · 처음이라면 추천', fx: ['기본 그대로'] },
+    { d: 2, icon: 'skull', c: '#ff9a8a', line: '디펜스 게임에 익숙해요', fx: [`몬스터 체력 +${pct(tune.diff_hard_hp)}%`] },
+  ];
+}
+function pickDiff(d) { save.diff = d; save.diffPicked = true; writeSave(); sfx('ui'); }
+function drawDiffModal() {
+  ctx.fillStyle = 'rgba(6,8,20,0.7)'; ctx.fillRect(0, 0, W, H);
+  panel(W / 2 - 450, 120, 900, 460, 0.95, 18);
+  textGlow('어떤 모험을 원하세요?', W / 2, 172, 34, '#ffe6a8', '#ffb050');
+  let chosen = -1;
+  diffCards().forEach((c, i) => {
+    const x = W / 2 - 405 + i * 280, y = 214, w = 250, h = 270, hot = inRect(x, y, w, h), rec = c.d === 1;
+    ctx.save(); if (hot || rec) { ctx.shadowColor = c.c; ctx.shadowBlur = hot ? 26 : 14; }
+    rrect(x, y, w, h, 16); const g = ctx.createLinearGradient(0, y, 0, y + h); g.addColorStop(0, hot ? '#3e4a84' : '#2c3562'); g.addColorStop(1, '#161b36'); ctx.fillStyle = g; ctx.fill();
+    ctx.lineWidth = rec ? 3.5 : 2; ctx.strokeStyle = rec || hot ? c.c : 'rgba(232,206,140,0.5)'; ctx.stroke(); ctx.restore();
+    if (rec) { const bw = 64; rrect(x + w / 2 - bw / 2, y - 13, bw, 26, 13); ctx.fillStyle = '#f0bf5a'; ctx.fill(); text('추천', x + w / 2, y, 14, '#2a1a04', 'center', 900); }
+    ctx.beginPath(); ctx.arc(x + w / 2, y + 66, 36, 0, 7); ctx.fillStyle = 'rgba(10,12,28,0.7)'; ctx.fill(); ctx.strokeStyle = c.c; ctx.lineWidth = 2; ctx.stroke();
+    drawIcon(c.icon, x + w / 2, y + 66, 18, c.c);
+    textOut(DIFF_KO[c.d], x + w / 2, y + 134, 30, '#ffffff', 'center', 900);
+    text(c.line, x + w / 2, y + 172, 15, '#e0e6f8', 'center', 700);
+    c.fx.forEach((f, k) => text(f, x + w / 2, y + 208 + k * 24, 14, c.c, 'center', 800));
+    if (hot && mouse.click) chosen = c.d;
+  });
+  text(`어려움으로 깨면 지역마다 훈장 별 +${tune.hard_clear_stars} · 지도에서 언제든 바꿀 수 있어요`, W / 2, 532, 15, '#c8d4f0', 'center', 600);
+  if (chosen >= 0) pickDiff(chosen);
+  else if (pressed('Enter')) pickDiff(1);
+}
+// map hover: what is still left to win in a region
+function drawGoals(i) {
+  const [x, y] = MAP_NODES[i], L = tune.lives, lines = [];
+  if (save.stars[i] < 3) lines.push(['star', `★3: 하트 ${Math.ceil(L * tune.star3_frac)}개 이상 남기기`]);
+  stageFeats(i).forEach((k, j) => { if (!save.feats[i][j]) lines.push(['star', '과제: ' + FEAT[k].ko()]); });
+  if (!save.crowns[i]) lines.push(['crown', `왕관: 하트 ${tune.heroic_lives}개로 영웅 도전`]);
+  if (!save.hard[i] && tune.hard_clear_stars > 0) lines.push(['skull', `훈장: 어려움으로 깨기 (별 +${tune.hard_clear_stars})`]);
+  if (!lines.length) lines.push(['check', '모든 목표 달성!']);
+  const w = 310, h = 44 + lines.length * 26, px = x + 64 + w < W - 16 ? x + 64 : x - 64 - w, py = Math.max(16, Math.min(H - 140 - h, y - 70));
+  panel(px, py, w, h, 0.95);
+  text(CONFIG.stages[i].name + ' · 남은 목표', px + 16, py + 22, 15, '#ffe6a8', 'left', 800);
+  lines.forEach(([ic, s], k) => { drawIcon(ic, px + 26, py + 50 + k * 26, 8, '#ffd84a'); text(s, px + 42, py + 50 + k * 26, 14, '#e0e6f8', 'left', 600); });
+}
 function drawBook() {
   drawBlurBg();
   textOut('마법서', W / 2, 60, 40, '#fff', 'center', 900);
-  const free = starsTotal() - starsSpent();
+  const free = starsFree(), src = starSources();
   drawIcon('star', W / 2 - 250, 104, 13, '#ffd84a'); text(`쓸 수 있는 별 ${free}  (모은 별 ${starsTotal()}) · 효과는 단계마다 쌓인다`, W / 2 - 230, 105, 18, '#ffe6a8', 'left', 700);
+  text(`지역 ${src.stage} · 왕관 ${src.crown} · 훈장 ${src.hard} · 과제 ${src.feat} · 도감 ${src.codex} · 무한 ${src.endless}  (최대 ${starMax()})`, W / 2, 132, 14, '#c8d4f0', 'center', 600);
   UPGRADES.forEach((u, i) => {
     const x = 120 + (i % 3) * 360, y = 150 + Math.floor(i / 3) * 210, lv = upgLv(u.id);
     panel(x, y, 320, 180, 0.88);
@@ -2283,6 +2714,7 @@ function drawBook() {
     if (lv < 3) { const c = UPG_COST[lv]; if (textButton(`익히기 · 별 ${c}`, x + 96, y + 120, 200, 42, free >= c)) { if (free >= c) { save.upg[u.id] = lv + 1; writeSave(); sfx('upgrade'); } else sfx('deny'); } }
     else text('모두 익힘', x + 196, y + 141, 17, '#ffd84a', 'center', 800);
   });
+  text(`영웅 도전에서는 마법서 효과가 ${Math.round(tune.heroic_upg_share * 100)}%만 적용돼요`, W / 2, H - 59, 14, '#ffd84a', 'center', 700);
   if (textButton('되돌리기', 120, H - 84, 170, 50)) { save.upg = {}; writeSave(); sfx('sell'); }
   if (textButton('지도로', W - 290, H - 84, 170, 50, true) || pressed('Escape')) { scene = 'map'; sfx('ui'); }
 }
@@ -2293,12 +2725,18 @@ function drawCodex() {
   EL.forEach((e, i) => { const x = 70 + i * 232, y = 122; panel(x, y, 216, 70, 0.85); drawEl(e, x + 30, y + 35, 15, EL_HEX[i]); const nm = CONFIG.towers[e].name; text(nm[0], x + 54, y + 26, 15, '#fff', 'left', 800); text(`${nm[1]} › ${nm[2]}`, x + 54, y + 50, 11, '#aab4cc', 'left', 600); });
   FUSION_KEYS.forEach((key, i) => {
     const x = 70 + (i % 5) * 232, y = 214 + Math.floor(i / 5) * 210, known = save.codex.includes(key), [a, b] = key.split('+');
-    panel(x, y, 216, 190, 0.88);
-    ctx.beginPath(); ctx.arc(x + 108, y + 56, 40, 0, 7); const g = ctx.createRadialGradient(x + 108, y + 56, 4, x + 108, y + 56, 40); g.addColorStop(0, known ? EL_HEX[EL.indexOf(a)] : '#333'); g.addColorStop(1, known ? EL_DIM[EL.indexOf(b)] : '#151820'); ctx.fillStyle = g; ctx.fill(); ctx.strokeStyle = known ? '#e8ce8c' : '#555'; ctx.lineWidth = 2; ctx.stroke();
-    ctx.globalAlpha = known ? 1 : 0.5; drawEl(a, x + 92, y + 52, 14, known ? '#fff' : EL_HEX[EL.indexOf(a)]); drawEl(b, x + 124, y + 60, 14, known ? '#fff' : EL_HEX[EL.indexOf(b)]); ctx.globalAlpha = 1;
-    textOut(known ? CONFIG.fusions[key].name : '???', x + 108, y + 116, 20, known ? '#fff' : '#888');
-    text(`${EL_KO[EL.indexOf(a)]} + ${EL_KO[EL.indexOf(b)]}`, x + 108, y + 140, 14, EL_HEX[EL.indexOf(b)], 'center', 700);
-    if (known) { const d = DESC[FUSION_KIND[key]]; const half = Math.ceil(d.length / 2); const cut = d.lastIndexOf(' ', half + 4) > 6 ? d.lastIndexOf(' ', half + 4) : half; text(d.slice(0, cut), x + 108, y + 160, 11.5, '#c8d4f0', 'center', 500); text(d.slice(cut).trim(), x + 108, y + 176, 11.5, '#c8d4f0', 'center', 500); }
+    panel(x, y, 216, 204, 0.88);
+    ctx.beginPath(); ctx.arc(x + 108, y + 50, 36, 0, 7); const g = ctx.createRadialGradient(x + 108, y + 50, 4, x + 108, y + 50, 36); g.addColorStop(0, known ? EL_HEX[EL.indexOf(a)] : '#333'); g.addColorStop(1, known ? EL_DIM[EL.indexOf(b)] : '#151820'); ctx.fillStyle = g; ctx.fill(); ctx.strokeStyle = known ? '#e8ce8c' : '#555'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.globalAlpha = known ? 1 : 0.5; drawEl(a, x + 92, y + 46, 14, known ? '#fff' : EL_HEX[EL.indexOf(a)]); drawEl(b, x + 124, y + 54, 14, known ? '#fff' : EL_HEX[EL.indexOf(b)]); ctx.globalAlpha = 1;
+    textOut(known ? CONFIG.fusions[key].name : '???', x + 108, y + 106, 20, known ? '#fff' : '#888');
+    text(`${EL_KO[EL.indexOf(a)]} + ${EL_KO[EL.indexOf(b)]}`, x + 108, y + 129, 14, EL_HEX[EL.indexOf(b)], 'center', 700);
+    if (!known) { const rl = FUSION_ROLE[FUSION_KIND[key]]; // an unknown fusion still hints at its job
+      if (measure(rl, 12, 600) <= 196) text(rl, x + 108, y + 156, 12, '#8892aa', 'center', 600);
+      else { const h2 = Math.ceil(rl.length / 2), c2 = rl.lastIndexOf(' ', h2 + 3) > 4 ? rl.lastIndexOf(' ', h2 + 3) : h2; text(rl.slice(0, c2), x + 108, y + 152, 12, '#8892aa', 'center', 600); text(rl.slice(c2).trim(), x + 108, y + 168, 12, '#8892aa', 'center', 600); } }
+    if (known) { const d = DESC[FUSION_KIND[key]]; const half = Math.ceil(d.length / 2); const cut = d.lastIndexOf(' ', half + 4) > 6 ? d.lastIndexOf(' ', half + 4) : half; text(d.slice(0, cut), x + 108, y + 149, 11.5, '#c8d4f0', 'center', 500); text(d.slice(cut).trim(), x + 108, y + 164, 11.5, '#c8d4f0', 'center', 500);
+      const aw = '각성 · ' + CONFIG.fusions[key].awakeDesc; // the awakened trait, small and dim under the description
+      if (measure(aw, 10.5, 600) <= 200) text(aw, x + 108, y + 186, 10.5, '#b8a36c', 'center', 600);
+      else { const h2 = Math.ceil(aw.length / 2), c2 = aw.lastIndexOf(' ', h2 + 3) > 6 ? aw.lastIndexOf(' ', h2 + 3) : h2; text(aw.slice(0, c2), x + 108, y + 181, 10.5, '#b8a36c', 'center', 600); text(aw.slice(c2).trim(), x + 108, y + 194, 10.5, '#b8a36c', 'center', 600); } }
   });
   if (textButton('지도로', W - 290, H - 70, 170, 48, true) || pressed('Escape')) { scene = 'map'; sfx('ui'); }
 }
@@ -2358,21 +2796,23 @@ const scenes = {
     },
   },
   title: {
-    update(dt) { titleT += dt; },
+    update(dt) { titleT += dt; musicTick(0); },
     draw() { drawTitle(); },
   },
-  map: { update() {}, draw() { drawMap(); } },
-  book: { update() {}, draw() { drawBook(); } },
-  codex: { update() {}, draw() { drawCodex(); } },
+  map: { update() { musicTick(0); }, draw() { drawMap(); } }, // map music: the calm layer in the home key
+  book: { update() { musicTick(0); }, draw() { drawBook(); } },
+  codex: { update() { musicTick(0); }, draw() { drawCodex(); } },
   play: {
     update(dt) {
       if (pressed('KeyP') || (pressed('Escape') && !state.sel && !state.aim)) { scene = 'pause'; return; }
       if (pressed('Escape')) { state.sel = null; state.aim = null; }
-      if (state.introQ.length) { if (mouse.click || pressed('Space') || pressed('Enter')) { state.introQ.shift(); sfx('ui'); } mouse.click = false; musicTick(false); return; }
+      if (state.introQ.length) { if (mouse.click || pressed('Space') || pressed('Enter')) { state.introQ.shift(); sfx('ui'); } mouse.click = false; musicTick(0); return; }
       if (!state.ended) playInput(); else mouse.click = false;
-      for (let i = 0; i < (state.ended ? 1 : state.speed); i++) updatePlay(dt);
-      musicTick(state.enemies.some(e => e.boss && !e.dead));
-      if (state.ended) { state.endT += dt; if (state.endT > 1.6) { scene = state.ended === 'win' ? 'results' : 'over'; state.vt = 0; } }
+      for (let i = 0; i < (state.ended ? 1 : state.speed); i++) { const k = finaleK(); if (k > 0) updatePlay(dt * k); } // hit-stop skips the step, slow motion shrinks it
+      state.stopT = Math.max(0, (state.stopT || 0) - dt); if (state.stopT <= 0) state.slowT = Math.max(0, (state.slowT || 0) - dt); // real time, depends only on state
+      updateHudFx(dt);
+      musicTick(musicLevel());
+      if (state.ended) { if (state.slowT <= 0 && state.stopT <= 0) state.endT += dt; if (state.endT > 1.6) { scene = state.ended === 'win' ? 'results' : 'over'; state.vt = 0; } } // results wait for the slow motion
     },
     draw() { drawPlayFrame(); drawHUD(state.ended || state.introQ.length ? [] : menuItems()); if (state.introQ.length) drawIntro(state.introQ[0]); },
   },
@@ -2381,6 +2821,7 @@ const scenes = {
     draw() {
       drawPlayFrame(); drawHUD([]);
       overlayPanel('일시정지', '#ffe6a8', stageCfg().name + ' · 웨이브 ' + state.wave + ' / ' + stageCfg().waves.length);
+      if (state.mode !== 'endless' && stageFeats(state.stage).length) text('이번 지역 과제: ' + stageFeats(state.stage).map(k => FEAT[k].ko()).join(' / '), W / 2, 280, 14, '#ffd84a', 'center', 700);
       if (textButton('계속하기', W / 2 - 130, 300, 260, 54, true)) { scene = 'play'; sfx('ui'); }
       if (textButton('다시 시작', W / 2 - 130, 370, 260, 50)) { startStage(state.stage, state.mode); scene = 'play'; sfx('ui'); }
       if (textButton(muted ? '소리 켜기' : '소리 끄기', W / 2 - 130, 434, 260, 50)) setMuted(!muted);
@@ -2393,11 +2834,27 @@ const scenes = {
     draw() {
       drawPlayFrame();
       if (state.mode === 'endless') overlayPanel('폭풍에 휩쓸렸다', '#ff9a8a', `웨이브 ${state.wave}까지 버텼다 · 최고 기록 ${save.endless}` + (state.newBest ? ' · 새 기록!' : ''));
-      else overlayPanel('마을이 무너졌다…', '#ff9a8a', (state.mode === 'hero' ? '영웅 도전 · ' : '') + `${stageCfg().name} · 웨이브 ${state.wave} / ${stageCfg().waves.length}에서`);
-      text(`쓰러뜨린 몬스터 ${state.stats.kills} · 만든 융합 ${state.stats.fusions.length}`, W / 2, 310, 18, '#e0e6f8');
-      text('팁: ' + (state.stats.fusions.length ? '저항이 있는 적에겐 다른 원소를, 박쥐에겐 바람·번개를' : '2단계 마법진에 다른 원소를 더해 융합 마법을 만들어 보세요'), W / 2, 346, 15, '#aab4cc');
-      if (textButton('다시 하기 (R)', W / 2 - 130, 400, 260, 56, true)) { startStage(state.stage, state.mode); scene = 'play'; sfx('ui'); }
-      if (textButton('지도로', W / 2 - 130, 474, 260, 50)) { scene = 'map'; sfx('ui'); }
+      else overlayPanel('마을이 무너졌다…', '#ff9a8a', (state.mode === 'hero' ? '영웅 도전 · ' : '') + `${stageCfg().name} · 웨이브 ${state.wave} / ${stageCfg().waves.length}에서` + (state.diff !== 1 ? ' · 난이도 ' + DIFF_KO[state.diff] : ''));
+      // the real reason first: no circles at all, then gold left unspent, and only then the monster that cost the most hearts
+      const lead = Object.entries(state.stats.leakBy || {}).sort((a, b) => b[1] - a[1])[0], gold = Math.floor(state.gold);
+      const advice = !state.towers.length ? { icon: 'warn', a1: '마법진을 하나도 세우지 않았어요', a2: '빛나는 빈 자리를 눌러 마법진을 세우세요' }
+        : gold >= costBuild() * 2 ? { icon: 'coin', a1: `금화 ${gold}이 남았어요`, a2: '남은 금화로 마법진을 더 세우거나 강화하세요' }
+        : lead ? { kind: lead[0], a1: '가장 많이 뚫고 간 적: ' + ENEMY[lead[0]].name + ' (하트 -' + lead[1] + ')', a2: '이렇게 막자: ' + COUNTER[lead[0]][1] } : null;
+      const top = advice;
+      text(`쓰러뜨린 몬스터 ${state.stats.kills} · 만든 융합 ${state.stats.fusions.length}`, W / 2, top ? 296 : 310, 18, '#e0e6f8');
+      if (advice) { const { a1, a2 } = advice;
+        const w = Math.max(measure(a1, 16, 800), measure(a2, 15, 700)), fs = Math.min(1, 470 / w), x0 = W / 2 - (Math.min(w, 470) + 56) / 2;
+        if (advice.kind) monsterBadge(advice.kind, x0 + 22, 338, 22); else { ctx.beginPath(); ctx.arc(x0 + 22, 338, 22, 0, 7); ctx.fillStyle = '#1a2040'; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = '#e8ce8c'; ctx.stroke(); drawIcon(advice.icon, x0 + 22, 338, 12, advice.icon === 'coin' ? '#ffd04a' : '#ffb070'); }
+        text(a1, x0 + 56, 327, 16 * fs, '#ffd0c0', 'left', 800); text(a2, x0 + 56, 350, 15 * fs, '#9fe0ff', 'left', 700); }
+      const tipY = top ? 380 : 346;
+      if (state.mode === 'endless' && state.newStars > 0) text('무한의 폭풍 이정표! 별 +' + state.newStars, W / 2, top ? tipY : 374, 16, '#ffd84a', 'center', 800);
+      if (!(top && state.mode === 'endless' && state.newStars > 0)) text('팁: ' + (state.stats.fusions.length ? '저항이 있는 적에겐 다른 원소를, 박쥐에겐 바람·번개를' : !state.towers.some(t => t.fusion || t.lv >= 2) ? '마법진을 눌러 강화하면 더 세고 더 멀리 쏴요' : '2단계 마법진에 다른 원소를 더해 융합 마법을 만들어 보세요'), W / 2, tipY, 15, '#aab4cc');
+      // lost the same region again and again: offer 쉬움 (normal regions only)
+      const offer = state.mode === 'normal' && save.diff > 0 && (save.fails[state.stage] || 0) >= tune.easy_offer_fails;
+      if (textButton('다시 하기 (R)', W / 2 - 130, offer ? 396 : 400, 260, offer ? 48 : 56, true)) { startStage(state.stage, state.mode); scene = 'play'; sfx('ui'); }
+      if (offer) { if (textButton('쉬움으로 다시 하기', W / 2 - 130, 452, 260, 44)) { save.diff = 0; writeSave(); startStage(state.stage); scene = 'play'; sfx('ui'); }
+        text('쉬움에서도 별은 똑같이 받아요', W / 2, 507, 13, '#a8f0c0', 'center', 700); }
+      if (textButton('지도로', W / 2 - 130, offer ? 520 : 474, 260, offer ? 42 : 50)) { scene = 'map'; sfx('ui'); }
       mouse.click = false;
     },
   },
@@ -2413,17 +2870,25 @@ const scenes = {
       const mode = state.mode;
       if (mode === 'hero') overlayPanel('영웅 도전 성공!', '#ffd84a', stageCfg().name + ' — 하트 하나로 지켜냈다');
       else if (mode === 'endless') overlayPanel('폭풍을 모두 견뎠다!', '#9fe0ff', `웨이브 ${state.wave} 전부 · 최고 기록 ${save.endless}`);
-      else overlayPanel(last ? '마을을 지켜냈다!' : '지역 수호 성공!', '#ffe6a8', last ? '폭풍 마왕이 쓰러지고, 마을에 맑은 하늘이 돌아왔다.' : stageCfg().name + ' — ' + stageCfg().sub);
-      if (mode === 'hero') { const pop = Math.min(1, Math.max(0, (state.vt - 0.4) * 4)); drawIcon('crown', W / 2, 324, 46 * (pop ? 1 + 0.3 * (1 - pop) : 1), pop ? '#ffd84a' : 'rgba(255,255,255,0.15)'); }
-      else for (let k = 0; k < 3; k++) { const shown = k < state.starsWon && state.vt > 0.4 + k * 0.45, pop = shown ? Math.min(1, (state.vt - 0.4 - k * 0.45) * 5) : 1, s = (k === 1 ? 34 : 28) * (shown ? 1 + 0.3 * (1 - pop) : 1);
-        drawIcon('star', W / 2 - 90 + k * 90, k === 1 ? 318 : 330, s, shown ? '#ffd84a' : 'rgba(255,255,255,0.15)'); }
-      text(`남은 하트 ${state.lives} / ${tune.lives} · 쓰러뜨린 몬스터 ${state.stats.kills} · 만든 융합 ${state.stats.fusions.length}`, W / 2, 386, 16, '#e0e6f8');
-      if (state.newStars > 0) text(`새 별 ${state.newStars}개! 마법서에서 영구 강화를 익히세요`, W / 2, 414, 15, '#ffd84a', 'center', 700);
-      if (mode === 'hero' && state.newCrown) text('새 왕관! 지도에 왕관이 표시된다', W / 2, 414, 15, '#ffd84a', 'center', 700);
+      else overlayPanel(last ? '마을을 지켜냈다!' : '지역 수호 성공!', '#ffe6a8', (last ? '폭풍 마왕이 쓰러지고, 마을에 맑은 하늘이 돌아왔다.' : stageCfg().name + ' — ' + stageCfg().sub) + (state.diff !== 1 ? ' · 난이도 ' + DIFF_KO[state.diff] : ''));
+      if (mode === 'hero') { const pop = Math.min(1, Math.max(0, (state.vt - 0.4) * 4)); drawIcon('crown', W / 2, 304, 40 * (pop ? 1 + 0.3 * (1 - pop) : 1), pop ? '#ffd84a' : 'rgba(255,255,255,0.15)'); }
+      else for (let k = 0; k < 3; k++) { const shown = k < state.starsWon && state.vt > 0.4 + k * 0.45, pop = shown ? Math.min(1, (state.vt - 0.4 - k * 0.45) * 5) : 1, s = (k === 1 ? 32 : 26) * (shown ? 1 + 0.3 * (1 - pop) : 1);
+        drawIcon('star', W / 2 - 90 + k * 90, k === 1 ? 300 : 310, s, shown ? '#ffd84a' : 'rgba(255,255,255,0.15)'); }
+      text(`남은 하트 ${state.lives} / ${mode === 'hero' ? tune.heroic_lives : tune.lives} · 쓰러뜨린 몬스터 ${state.stats.kills} · 만든 융합 ${state.stats.fusions.length}`, W / 2, 350, 16, '#e0e6f8');
+      if (mode === 'normal') text(`★★★ 하트 ${Math.ceil(tune.lives * tune.star3_frac)}개 이상 · ★★ ${Math.ceil(tune.lives * tune.star2_frac)}개 이상`, W / 2, 372, 13, '#aab4cc', 'center', 600);
+      if (mode !== 'endless') stageFeats(state.stage).forEach((k, j) => { // the region's two feats: done (gold tick) or still open (lock)
+        const done = save.feats[state.stage][j], fresh = state.newFeats && state.newFeats.includes(k), y = 398 + j * 24, label = FEAT[k].ko() + (fresh ? '  — 과제 달성! 별 +1' : '');
+        const w = measure(label, 15, 700); drawIcon(done ? 'check' : 'lock', W / 2 - w / 2 - 14, y, 8, done ? '#ffd84a' : '#7a8098'); text(label, W / 2 + 6, y, 15, done ? '#ffd84a' : '#9aa2bc', 'center', 700); });
+      let msg = '';
+      if (mode === 'hero' && state.newCrown && tune.crown_stars > 0) msg = '왕관 획득! 마법서 별 +' + tune.crown_stars;
+      else if (mode === 'normal' && state.newHard && tune.hard_clear_stars > 0) msg = `어려움 훈장 획득! 새 별 ${state.newStars}개`;
+      else if (mode === 'endless' && state.newStars > 0) msg = '무한의 폭풍 이정표! 별 +' + state.newStars;
+      else if (state.newStars > 0) msg = `새 별 ${state.newStars}개! 마법서에서 영구 강화를 익히세요`;
+      if (msg) text(msg, W / 2, 448, 15, '#ffd84a', 'center', 800);
       const n = mode === 'normal' ? state.stage + 1 : CONFIG.stages.length;
-      if (n < CONFIG.stages.length) { if (textButton('다음 지역: ' + CONFIG.stages[n].name, W / 2 - 150, 440, 300, 54, true)) { startStage(n); scene = 'play'; sfx('wave'); } }
-      if (textButton('다시 하기', W / 2 - 150, 504, 145, 46)) { startStage(state.stage, state.mode); scene = 'play'; sfx('ui'); }
-      if (textButton('지도로', W / 2 + 5, 504, 145, 46, n >= CONFIG.stages.length)) { scene = 'map'; sfx('ui'); }
+      if (n < CONFIG.stages.length) { if (textButton('다음 지역: ' + CONFIG.stages[n].name, W / 2 - 150, 464, 300, 48, true)) { startStage(n); scene = 'play'; sfx('wave'); } }
+      if (textButton('다시 하기', W / 2 - 150, 518, 145, 42)) { startStage(state.stage, state.mode); scene = 'play'; sfx('ui'); }
+      if (textButton('지도로', W / 2 + 5, 518, 145, 42, n >= CONFIG.stages.length)) { scene = 'map'; sfx('ui'); }
       mouse.click = false;
     },
   },
@@ -2432,7 +2897,7 @@ const SCENES_3D = { play: 1, pause: 1, over: 1, results: 1, figures: 1 };
 
 // ---- Loop: fixed step, frame time clamped ---------------------------------------------
 function step() {
-  if (pressed('KeyM')) { setMuted(!muted); hit.delete('KeyM'); }
+  if (pressed('KeyM')) { setMuted(!muted); hit.delete('KeyM'); if (scene === 'play' && state) banner(muted ? '소리 꺼짐 (M)' : '소리 켜짐 (M)', '#e0e6f8', 1.2); }
   // 2D screens read their keys and clicks while drawing, so theirs are cleared after the draw
   const three = !!SCENES_3D[scene];
   scenes[scene].update(STEP); mouse.rclick = false;
@@ -2450,9 +2915,26 @@ function drawFrame() {
   const three = !!SCENES_3D[scene]; glCanvas.style.visibility = three ? 'visible' : 'hidden';
   if (!three) ctx.clearRect(0, 0, W, H);
   scenes[scene].draw();
+  if (glLost && three) { panel(W / 2 - 300, H / 2 - 50, 600, 100, 0.95); textOut('화면을 다시 불러오는 중이에요', W / 2, H / 2 - 14, 24, '#ffe6a8'); text('잠시 기다려도 그대로면 새로고침해 주세요 (기록은 저장돼 있어요)', W / 2, H / 2 + 22, 15, '#d8def0', 'center', 600); }
   if (!three) { hit.clear(); mouse.click = false; }
 }
-function frame() { tick(); requestAnimationFrame(frame); }
+// a phone may take the 3D context away (memory, background tab): pause the fight and say so, and carry on when it comes back
+let glLost = false;
+glCanvas.addEventListener('webglcontextlost', e => { e.preventDefault(); glLost = true; if (scene === 'play') scene = 'pause'; });
+glCanvas.addEventListener('webglcontextrestored', () => { glLost = false; });
+// a machine that cannot keep up (frames slower than 36 ms, under about 28 fps, for a few seconds) drops to the light drawing by itself
+let slowFrames = 0, lastFrameAt = 0;
+function goLite() {
+  LITE = true; composer = null; bloom = null; renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 1)); fit();
+  sun.shadow.mapSize.setScalar(1024); if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; }
+  for (const en of (state && state.enemies) || []) en.s.traverse(o => { if (o.isMesh) o.castShadow = false; });
+}
+function frame() {
+  const now = performance.now();
+  if (!LITE && !CHEAP && lastFrameAt && document.visibilityState === 'visible' && SCENES_3D[scene]) { const ms = now - lastFrameAt; slowFrames = ms > 36 && ms < 250 ? slowFrames + 1 : Math.max(0, slowFrames - 2); if (slowFrames > 120) goLite(); }
+  lastFrameAt = now;
+  tick(); requestAnimationFrame(frame);
+}
 // A headless browser on a time budget runs timers but almost no animation frames: a timer
 // ticks when no frame has come for 100 ms on a visible page; a hidden tab stays paused.
 function timer() { if (document.visibilityState === 'visible' && clock.now() - last > 0.1) tick(); }
@@ -2490,7 +2972,7 @@ if (params.get('demo')) {
   pairs.slice(0, nT).forEach(([a, b], i) => { const sp = state.spots[i]; if (!sp) return; buildTower(sp, a); upgradeTower(sp.tower); fuseTower(sp.tower, b); upgradeTower(sp.tower); });
   scene = 'play'; state.sel = null; callWave();
   for (let i = 0; i < Number(params.get('demo')) * 60; i++) step();
-  state.gold = 420; state.pops.length = 0;
+  state.gold = 420; state.pops.length = 0; hudFx.goldShown = state.gold;
   if (params.get('pick')) { state.sel = { spot: state.spots[0] }; state.menuT = 1; state.spots[0].tower.prio = 1; state.inspect = state.enemies.find(e => !e.dead && !e.leaked && e.kind === params.get('pick')) || state.enemies.find(e => !e.dead && !e.leaked) || null; }
 }
 last = clock.now();
@@ -2509,10 +2991,16 @@ else { requestAnimationFrame(frame); setInterval(timer, 50); }
   const canFull = !!(root.requestFullscreen || root.webkitRequestFullscreen);
   const isFull = () => !!(document.fullscreenElement || document.webkitFullscreenElement) || matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   let skipped = false;
+  // the fullscreen button never covers the game's own buttons: it sits in the empty side margin when there is one,
+  // and otherwise shows only on the title screen (top right, where the title has nothing to press)
   function update() {
     const upright = innerHeight > innerWidth;
     turn.classList.toggle('on', touch && upright && !skipped);
-    full.classList.toggle('on', touch && !upright && canFull && !isFull());
+    const margin = (innerWidth - 1280 * Math.min(innerWidth / 1280, innerHeight / 720)) / 2, side = margin >= 150; // the pill is about 130px wide
+    const sc = window.game && window.game.scene, show = touch && !upright && canFull && !isFull() && (side || sc === 'title');
+    full.classList.toggle('on', show);
+    full.style.left = side ? '8px' : 'auto'; full.style.right = side ? 'auto' : '14px';
+    full.style.top = side ? 'auto' : '14px'; full.style.bottom = side ? '14px' : 'auto';
     if (!upright) hint.textContent = '';
   }
   // a browser may leave either promise hanging, so neither is waited on for long
@@ -2531,7 +3019,7 @@ else { requestAnimationFrame(frame); setInterval(timer, 50); }
   skip.addEventListener('click', () => { skipped = true; update(); });
   addEventListener('resize', update); addEventListener('orientationchange', () => setTimeout(update, 200));
   document.addEventListener('fullscreenchange', update); document.addEventListener('webkitfullscreenchange', update);
-  update();
+  update(); setInterval(update, 400); // the scene changes without an event: look again now and then
 })();
 </script>
 </body>
