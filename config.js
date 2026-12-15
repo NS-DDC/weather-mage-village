@@ -11,6 +11,11 @@ window.CONFIG = {
 
   // ---- economy ----
   lives: { value: 20, min: 1, max: 50, step: 1 },                  // village hearts per stage
+  heroic_lives: { value: 1, min: 1, max: 20, step: 1 },            // hearts in a heroic challenge (one leak loses)
+  heroic_hp: { value: 1.3, min: 1, max: 3, step: 0.05 },          // enemy HP multiplier in a heroic challenge
+  endless_waves: { value: 60, min: 10, max: 200, step: 5 },       // generated waves in the endless storm
+  endless_gold: { value: 520, min: 100, max: 2000, step: 10 },    // starting gold in the endless storm
+  endless_hp: { value: 1.6, min: 0.5, max: 5, step: 0.05 },       // enemy HP multiplier in the endless storm
   build_cost: { value: 70, min: 20, max: 300, step: 5 },           // gold for a Lv1 rune circle, any element
   lv2_cost: { value: 90, min: 20, max: 400, step: 5 },             // gold, Lv1 -> Lv2
   lv3_cost: { value: 150, min: 20, max: 600, step: 5 },            // gold, Lv2 -> Lv3
