@@ -40,6 +40,7 @@
   model: "claude-opus-5-5 (wrote monsters.py)"
   date: 2026-12-15
   ships: true
+  note: "re-baked 2026-12-15 (rt2): storm lord glows only at chest core, eyes and glaive; wolf lighter fur + red scarf; golem redder stone + back lava cracks, no moss"
 - path: assets/salamander.png
   origin: code
   tool: "Blender 4.5.17 Eevee render of the salamander model built by blender/monsters.py (portrait for the wave preview, map and codex)"
@@ -70,21 +71,25 @@
   model: "claude-opus-5-5 (wrote monsters.py)"
   date: 2026-12-15
   ships: true
+  note: "re-baked 2026-12-15 (rt2): storm lord glows only at chest core, eyes and glaive; wolf lighter fur + red scarf; golem redder stone + back lava cracks, no moss"
 - path: assets/boss.png
   origin: code
   tool: "Blender 4.5.17 Eevee render of the boss model built by blender/monsters.py (portrait for the wave preview, map and codex)"
   model: "claude-opus-5-5 (wrote monsters.py)"
   date: 2026-12-15
   ships: true
+  note: "re-baked 2026-12-15 (rt2): storm lord glows only at chest core, eyes and glaive; wolf lighter fur + red scarf; golem redder stone + back lava cracks, no moss"
 - path: assets/monsters.js
   origin: code
   tool: "Blender 4.5.17, blender/monsters.py: the seven monsters as jointed meshes, exported as quantized data"
   model: "claude-opus-5-5 (wrote monsters.py)"
   date: 2026-12-15
   ships: true
+  note: "re-baked 2026-12-15 (rt2): storm lord glows only at chest core, eyes and glaive; wolf lighter fur + red scarf; golem redder stone + back lava cracks, no moss"
 - path: assets/images.js
   origin: code
   tool: "blender/pack_images.py: the pictures above as data URLs, so the game runs opened from disk"
   model: "claude-opus-5-5 (wrote pack_images.py)"
   date: 2026-12-15
   ships: true
+  note: "re-baked 2026-12-15 (rt2): storm lord glows only at chest core, eyes and glaive; wolf lighter fur + red scarf; golem redder stone + back lava cracks, no moss"

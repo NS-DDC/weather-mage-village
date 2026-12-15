@@ -111,7 +111,8 @@ def mirror(fn):
 # ---- the monsters ------------------------------------------------------------------------
 def wolf():
     begin('wolf')
-    fur = M('wolf_fur', (0.17, 0.19, 0.25), 0.8)
+    fur = M('wolf_fur', (0.32, 0.36, 0.48), 0.8)
+    scarf = M('wolf_scarf', (0.75, 0.12, 0.1), 0.7)
     dark = M('wolf_dark', (0.06, 0.065, 0.095), 0.85)
     belly = M('wolf_belly', (0.55, 0.57, 0.64), 0.85)
     eye = M('wolf_eye', (1, 0.55, 0.08), 0.3, emit=(1, 0.5, 0.05), estr=5)
@@ -126,8 +127,9 @@ def wolf():
     ell('body', (0.28, 0, 0.73), (0.27, 0.24, 0.28), fur)
     ell('body', (-0.3, 0, 0.67), (0.26, 0.21, 0.23), fur)
     ell('body', (0.06, 0, 0.55), (0.4, 0.15, 0.11), belly)
+    ell('body', (0.44, 0, 0.8), (0.1, 0.26, 0.27), scarf)  # red scarf: reads apart from the road from above
     for (x, z, l) in [(0.42, 0.93, 0.3), (0.3, 0.96, 0.32), (0.17, 0.93, 0.28), (0.04, 0.89, 0.22), (-0.1, 0.86, 0.18), (-0.24, 0.85, 0.15)]:
-        for yy in (-0.085, 0, 0.085):
+        for yy in (0,):
             cone('body', (x, yy, z - 0.1), (x - 0.2, yy * 1.7, z + l * 0.5), 0.075, dark)
     mirror(lambda s, k: [cone('body', (0.36, 0.14 * s, 0.75 + dz), (0.26, 0.32 * s, 0.68 + dz * 1.4), 0.08, fur) for dz in (-0.1, 0.05)])
     # head
@@ -340,9 +342,8 @@ def shaman():
 
 def golem():
     begin('golem')
-    stone = M('gol_stone', (0.32, 0.29, 0.26), 0.95)
+    stone = M('gol_stone', (0.36, 0.27, 0.24), 0.95)
     dark = M('gol_dark', (0.17, 0.16, 0.15), 0.95)
-    moss = M('gol_moss', (0.13, 0.3, 0.05), 1.0)
     lava = M('gol_lava', (1, 0.45, 0.08), 0.4, emit=(1, 0.4, 0.05), estr=8)
     crystal = M('gol_crystal', (0.95, 0.6, 0.15), 0.1, emit=(1, 0.5, 0.1), estr=1.5)
     N('body', (0, 0, 0.9), 'root', bob(0.03, 2))
@@ -355,11 +356,10 @@ def golem():
     ell('body', (0.44, 0, 1.0), (0.08, 0.15, 0.15), lava)
     for (y, z, r) in [(0.12, 1.25, 0.2), (-0.14, 1.2, -0.3), (0.2, 0.9, 0.6), (-0.2, 0.85, -0.5)]:
         ell('body', (0.4 + abs(y) * 0.1, y, z), (0.02, 0.012, 0.12), lava, rot=(r, 0, 0))
-    mirror(lambda s, k: (rock('body', (0, 0.62 * s, 1.3), (0.3, 0.28, 0.28), stone, 4 + s),
-                         ell('body', (0, 0.62 * s, 1.53), (0.22, 0.2, 0.07), moss)))
-    ell('body', (-0.22, 0, 1.6), (0.28, 0.35, 0.08), moss)
+    mirror(lambda s, k: rock('body', (0, 0.62 * s, 1.3), (0.3, 0.28, 0.28), stone, 4 + s))
+    for y in (-0.18, 0, 0.18): ell('body', (-0.08, y, 1.58), (0.3, 0.015, 0.02), lava)  # lava cracks on the back: seen from above
     for i, y in enumerate((-0.2, 0.05, 0.25)):
-        cone('body', (-0.3, y, 1.5), (-0.48, y * 1.4, 1.95 - i * 0.1), 0.09, crystal, seg=6, smooth=False)
+        cone('body', (-0.3, y, 1.5), (-0.48, y * 1.4, 1.95 - i * 0.1), 0.13, crystal, seg=6, smooth=False)
     rock('head', (0.3, 0, 1.5), (0.2, 0.2, 0.18), stone, 9)
     rock('head', (0.37, 0, 1.62), (0.12, 0.22, 0.06), dark, 10)
     mirror(lambda s, k: ell('head', (0.48, 0.07 * s, 1.52), (0.02, 0.05, 0.022), lava))
@@ -376,13 +376,13 @@ def golem():
 
 def boss():
     begin('boss')
-    armor = M('boss_armor', (0.1, 0.085, 0.14), 0.35, metal=0.7)
-    hi = M('boss_hi', (0.3, 0.2, 0.45), 0.3, metal=0.75)
-    glow = M('boss_glow', (0.6, 0.25, 1.0), 0.2, emit=(0.6, 0.25, 1.0), estr=8)
+    armor = M('boss_armor', (0.2, 0.17, 0.28), 0.35, metal=0.7)
+    hi = M('boss_hi', (0.38, 0.28, 0.55), 0.3, metal=0.75)
+    glow = M('boss_glow', (0.6, 0.25, 1.0), 0.2, emit=(0.6, 0.25, 1.0), estr=3)
     cape = M('boss_cape', (0.2, 0.04, 0.3), 0.75, double=True)
-    wing = M('boss_wing', (0.22, 0.06, 0.34), 0.5, emit=(0.5, 0.15, 0.85), estr=0.6, double=True)
+    wing = M('boss_wing', (0.22, 0.06, 0.34), 0.5, emit=(0.5, 0.15, 0.85), estr=0.15, double=True)
     horn = M('boss_horn', (0.05, 0.04, 0.06), 0.45)
-    eyes = M('boss_eyes', (0.95, 0.85, 1), 0.1, emit=(0.9, 0.8, 1), estr=12)
+    eyes = M('boss_eyes', (0.95, 0.85, 1), 0.1, emit=(0.9, 0.8, 1), estr=5)
     N('body', (0, 0, 1.0), 'root', bob(0.03))
     N('head', (0.06, 0, 1.74), 'body', timed('y', 0.12, 1.2))
     N('cape', (-0.17, 0, 1.58), 'body', timed('y', 0.06, 2.2))
@@ -393,25 +393,25 @@ def boss():
     ell('body', (0.05, 0, 1.36), (0.3, 0.36, 0.32), armor)
     ell('body', (0.07, 0, 1.12), (0.22, 0.27, 0.2), hi)
     ell('body', (0.33, 0, 1.38), (0.05, 0.08, 0.08), glow)
-    for z in (1.22, 1.5): ell('body', (0.26, 0, z), (0.07, 0.2, 0.012), glow, rot=(0, 0.35 if z < 1.3 else -0.2, 0))
+    for z in (1.22, 1.5): ell('body', (0.26, 0, z), (0.07, 0.2, 0.012), hi, rot=(0, 0.35 if z < 1.3 else -0.2, 0))
     for i in range(7):
         a = -PI * 0.75 + i / 6 * PI * 1.5
         cone('body', (0.22 * math.cos(a), 0.28 * math.sin(a), 0.92), (0.3 * math.cos(a), 0.36 * math.sin(a), 0.6), 0.1, hi if i % 2 else armor, seg=4, smooth=False)
     def side(s, k):
         ell('body', (0, 0.47 * s, 1.62), (0.23, 0.22, 0.18), hi)
-        ell('body', (0.02, 0.48 * s, 1.56), (0.24, 0.2, 0.06), glow)
+        ell('body', (0.02, 0.48 * s, 1.56), (0.24, 0.2, 0.06), hi)
         for dx in (0.08, -0.1): cone('body', (dx, 0.5 * s, 1.7), (dx - 0.06, 0.66 * s, 2.02), 0.06, horn)
         A = 'arm' + k
         limb(A, (0, 0.5 * s, 1.5), (0.1, 0.55 * s, 1.15), 0.1, 0.09, armor)
         limb(A, (0.1, 0.55 * s, 1.15), (0.3, 0.55 * s, 1.0), 0.09, 0.1, armor)
         ell(A, (0.35, 0.55 * s, 0.98), (0.11, 0.1, 0.1), hi)
-        for t in (-1, 0, 1): cone(A, (0.42, (0.55 + t * 0.04) * s, 0.95), (0.52, (0.55 + t * 0.05) * s, 0.86), 0.02, glow)
+        for t in (-1, 0, 1): cone(A, (0.42, (0.55 + t * 0.04) * s, 0.95), (0.52, (0.55 + t * 0.05) * s, 0.86), 0.02, hi)
         L = 'leg' + k
         limb(L, (0, 0.18 * s, 0.96), (0.05, 0.2 * s, 0.5), 0.13, 0.11, armor)
         ell(L, (0.13, 0.2 * s, 0.52), (0.08, 0.1, 0.1), hi)
         cone(L, (0.18, 0.2 * s, 0.55), (0.32, 0.2 * s, 0.62), 0.05, horn)
         limb(L, (0.05, 0.2 * s, 0.5), (0.0, 0.2 * s, 0.1), 0.11, 0.12, armor)
-        ell(L, (0.04, 0.2 * s, 0.33), (0.12, 0.13, 0.016), glow)
+        ell(L, (0.04, 0.2 * s, 0.33), (0.12, 0.13, 0.016), hi)
         ell(L, (0.08, 0.2 * s, 0.06), (0.2, 0.11, 0.07), hi)
         W = 'wing' + k
         S, E = (-0.17, 0.2 * s, 1.58), (-0.36, 0.8 * s, 2.12)
@@ -420,7 +420,7 @@ def boss():
         limb(W, S, E, 0.05, 0.04, hi, seg=8)
         for t in tips:
             limb(W, E, t, 0.03, 0.008, hi, seg=6)
-            ell(W, t, (0.03, 0.03, 0.03), glow)
+            ell(W, t, (0.03, 0.03, 0.03), hi)
         cone(W, E, (-0.36, 0.86 * s, 2.32), 0.04, horn, seg=6)
     mirror(side)
     # head: helm, slit eyes, great horns
@@ -430,7 +430,7 @@ def boss():
         ell('head', (0.245, 0.06 * s, 1.87), (0.02, 0.045, 0.014), eyes, rot=(0.25 * s, 0, 0))
         chain('head', [(0.05, 0.12 * s, 1.96), (-0.04, 0.3 * s, 2.06), (-0.1, 0.43 * s, 2.26), (-0.02, 0.47 * s, 2.48), (0.12, 0.42 * s, 2.6)], 0.075, 0.008, horn)
     mirror(hs)
-    for i in range(5): cone('head', (0.08 - abs(i - 2) * 0.03, (i - 2) * 0.05, 2.0), (0.06 - abs(i - 2) * 0.03, (i - 2) * 0.06, 2.16 - abs(i - 2) * 0.04), 0.022, glow, seg=6)
+    for i in range(5): cone('head', (0.08 - abs(i - 2) * 0.03, (i - 2) * 0.05, 2.0), (0.06 - abs(i - 2) * 0.03, (i - 2) * 0.06, 2.16 - abs(i - 2) * 0.04), 0.022, hi, seg=6)
     # glaive in the right hand
     limb('armR', (0.3, -0.55, 0.25), (0.46, -0.55, 2.2), 0.026, 0.026, armor, seg=8)
     ell('armR', (0.47, -0.55, 2.24), (0.06, 0.06, 0.06), glow)
